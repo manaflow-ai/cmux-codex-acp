@@ -64,6 +64,18 @@ model, effort, approval policy and sandbox per turn.
 | `session/prompt` with `_meta.steer` | `turn/steer` into the running turn; answered `steered` |
 | `session/cancel` | `turn/interrupt` for the session and its running subagents |
 | `session/set_mode`, `set_model`, `set_config_option` | per-turn overrides on the next `turn/start` |
+| `session/control` (extension) | `_meta.codexAppServer.control` forwards a small allow-list of thread controls: `status`, `thread/goal/get`, `thread/goal/set`, `thread/goal/clear`, `thread/read`, and message-only `thread/inject_items` |
+
+`session/control` is intended for an external coordinator (for example,
+acpmux) that already owns an ACP session. It requires `sessionId` and a
+control object under `_meta.codexAppServer.control`, whose `method` is one of
+the methods listed above. `thread/read` accepts `includeTurns`; goal set accepts
+`objective`, `status`, and `tokenBudget`; injection accepts only Responses API
+`message` items with a `user` or `assistant` role. The extension never forwards
+an arbitrary app-server method. `status` is answered locally and reports the
+live turn, pending approvals, and whether the session is subscribed or being
+replayed. Goal and thread-status notifications are retained as metadata on
+standard `session/update` messages.
 
 Prompt content: text, images (data or file URI), resource links (as
 `@path` mentions), embedded resources (quoted with their path).
@@ -72,7 +84,8 @@ Prompt content: text, images (data or file URI), resource links (as
 
 Requests the translator sends: `initialize`, `model/list`, `thread/start`,
 `thread/resume`, `thread/fork`, `thread/list`, `thread/unsubscribe`,
-`turn/start`, `turn/steer`, `turn/interrupt`.
+`thread/goal/get`, `thread/goal/set`, `thread/goal/clear`, `thread/read`,
+`thread/inject_items`, `turn/start`, `turn/steer`, `turn/interrupt`.
 
 Notifications:
 
@@ -111,7 +124,7 @@ Server requests:
 | others (`item/tool/call`, `account/chatgptAuthTokens/refresh`, `attestation/generate`, legacy v1 approvals) | method-not-found error |
 
 Not mapped, by design: thread management outside a session (archive,
-delete, sections, goals, attachments, metadata), skills, plugins,
+delete, sections, attachments, metadata), skills, plugins,
 marketplace, apps, file system and `command/exec` RPCs, account login and
 usage, feedback, config writes, realtime audio, fuzzy file search, Windows
 sandbox setup, review mode, compaction requests. They have no ACP

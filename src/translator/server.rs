@@ -96,6 +96,7 @@ impl State {
             | Pending::ThreadResume { client, .. }
             | Pending::ThreadFork { client, .. }
             | Pending::ThreadList { client }
+            | Pending::Control { client }
             | Pending::Ack { client } => out.push(Out::Client(err(&client, code, message))),
         }
     }
@@ -128,7 +129,7 @@ impl State {
             }
             Pending::ThreadStart { client, mode, effort } => match self.adopt_thread(r, mode, Some(effort)) {
                 Some(sid) => {
-                    let extra = json!({"_meta": {"codexAppServer": {"threadPath": r.pointer("/thread/path"), "cliVersion": r.pointer("/thread/cliVersion"), "model": r.get("model")}}});
+                    let extra = json!({"_meta": {"codexAppServer": {"threadPath": r.pointer("/thread/path"), "cliVersion": r.pointer("/thread/cliVersion"), "model": r.get("model"), "subscription": {"subscribed": true, "replaying": false}}}});
                     out.push(Out::Client(ok(&client, self.session_result(&sid, extra))));
                 }
                 None => out.push(Out::Client(err(&client, INTERNAL, "thread/start returned no thread"))),
@@ -141,6 +142,9 @@ impl State {
                 if replay {
                     self.replay(&sid, r.pointer("/thread/turns"), out);
                 }
+                if let Some(t) = self.threads.get_mut(&sid) {
+                    t.replaying = false;
+                }
                 // A thread resumed mid-turn (still live in this app-server).
                 if let Some(turn) = r
                     .pointer("/thread/turns")
@@ -152,7 +156,13 @@ impl State {
                 {
                     t.turn = Some(turn.to_owned());
                 }
-                out.push(Out::Client(ok(&client, self.session_result(&sid, json!({})))));
+                out.push(Out::Client(ok(
+                    &client,
+                    self.session_result(
+                        &sid,
+                        json!({"_meta": {"codexAppServer": {"subscription": {"subscribed": true, "replaying": replay}}}}),
+                    ),
+                )));
             }
             Pending::ThreadFork { client, mode } => match self.adopt_thread(r, mode, None) {
                 Some(sid) => out.push(Out::Client(ok(&client, self.session_result(&sid, json!({}))))),
@@ -204,6 +214,7 @@ impl State {
                 }
             }
             Pending::TurnSteer { client } => out.push(Out::Client(ok(&client, json!({"stopReason": "steered"})))),
+            Pending::Control { client } => out.push(Out::Client(ok(&client, r.clone()))),
             Pending::Ack { client } => out.push(Out::Client(ok(&client, json!({})))),
             Pending::Ignore => {}
         }
@@ -221,6 +232,25 @@ impl State {
         }
         let sid = thread.expect("known thread");
         match method {
+            // Goal and lifecycle notifications have no standard ACP update
+            // equivalent. Preserve them as metadata on a standard
+            // session-info update so control-plane clients can consume them
+            // without breaking ACP clients that ignore unknown metadata.
+            "thread/goal/updated" => out.push(update(
+                &sid,
+                json!({
+                    "sessionUpdate": "session_info_update",
+                    "_meta": {"codexAppServer": {"threadGoalUpdated": p.get("goal"), "turnId": p.get("turnId")}}
+                }),
+            )),
+            "thread/goal/cleared" => out.push(update(
+                &sid,
+                json!({"sessionUpdate": "session_info_update", "_meta": {"codexAppServer": {"threadGoalCleared": true}}}),
+            )),
+            "thread/status/changed" => out.push(update(
+                &sid,
+                json!({"sessionUpdate": "session_info_update", "_meta": {"codexAppServer": {"threadStatus": p.get("status")}}}),
+            )),
             "turn/started" => {
                 if let (Some(t), Some(turn)) =
                     (self.threads.get_mut(&sid), p.pointer("/turn/id").and_then(Value::as_str))

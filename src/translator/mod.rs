@@ -76,6 +76,12 @@ enum Pending {
     ThreadList {
         client: Value,
     },
+    /// An opt-in `session/control` extension. The request is translated only
+    /// for the small allow-list in `State::control`; standard ACP requests do
+    /// not use this path.
+    Control {
+        client: Value,
+    },
     TurnStart {
         client: Value,
         thread: String,
@@ -158,6 +164,10 @@ struct Thread {
     usage: Option<Value>,
     /// A subagent's last reported state.
     sub_state: Option<&'static str>,
+    /// A `session/load` replay is in progress. This is exposed through the
+    /// control status surface so a remote coordinator can distinguish replay
+    /// from live subscription.
+    replaying: bool,
 }
 
 struct State {
@@ -279,6 +289,7 @@ impl Translator {
                 | Pending::ThreadResume { client, .. }
                 | Pending::ThreadFork { client, .. }
                 | Pending::ThreadList { client }
+                | Pending::Control { client }
                 | Pending::TurnSteer { client }
                 | Pending::Ack { client }
                 | Pending::TurnStart { client, .. } => out.push(Out::Client(err(&client, INTERNAL, &message))),
@@ -413,6 +424,72 @@ impl State {
 mod tests {
     use super::*;
 
+    fn server_message<'a>(messages: &'a [Out], method: &str) -> &'a Value {
+        messages
+            .iter()
+            .find_map(|message| match message {
+                Out::Server(message) if message["method"] == method => Some(message),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected app-server {method} request, got {messages:?}"))
+    }
+
+    fn client_result(messages: &[Out], id: i64) -> Value {
+        messages
+            .iter()
+            .find_map(|message| match message {
+                Out::Client(message) if message["id"] == id => message.get("result").cloned(),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected ACP result {id}, got {messages:?}"))
+    }
+
+    fn initialized_session() -> (Translator, String) {
+        let translator = Translator::new(Options::default());
+        let start = translator.start();
+        let initialize = &start[0];
+        let initialize_id = match initialize {
+            Out::Server(message) => message["id"].clone(),
+            _ => panic!("expected app-server initialize"),
+        };
+        let after_initialize = translator.from_server(&json!({
+            "jsonrpc": "2.0",
+            "id": initialize_id,
+            "result": {"userAgent": "codex-test"}
+        }));
+        let model_list = server_message(&after_initialize, "model/list");
+        translator.from_server(&json!({
+            "jsonrpc": "2.0",
+            "id": model_list["id"].clone(),
+            "result": {"data": []}
+        }));
+        let initialize_client = translator.from_client(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": 1}
+        }));
+        assert!(
+            client_result(&initialize_client, 1)["_meta"]["codexAppServer"]["control"]["methods"].as_array().is_some()
+        );
+
+        let new_session = translator.from_client(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {}
+        }));
+        let thread_start = server_message(&new_session, "thread/start");
+        let thread_id = "thr-control-test";
+        let session = translator.from_server(&json!({
+            "jsonrpc": "2.0",
+            "id": thread_start["id"].clone(),
+            "result": {"thread": {"id": thread_id, "model": "gpt-test"}, "model": "gpt-test"}
+        }));
+        assert_eq!(client_result(&session, 2)["sessionId"], thread_id);
+        (translator, thread_id.to_owned())
+    }
+
     fn advertised_audio(audio_input: bool) -> bool {
         let translator = Translator::new(Options { audio_input, ..Options::default() });
         let server_initialize = translator.start();
@@ -449,5 +526,120 @@ mod tests {
     #[test]
     fn initialize_advertises_audio_when_explicitly_enabled() {
         assert!(advertised_audio(true));
+    }
+
+    #[test]
+    fn control_forwards_goal_get_and_preserves_server_result() {
+        let (translator, session) = initialized_session();
+        let request = translator.from_client(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "session/control",
+            "params": {
+                "sessionId": session,
+                "_meta": {"codexAppServer": {"control": {"method": "thread/goal/get"}}}
+            }
+        }));
+        let app_request = server_message(&request, "thread/goal/get");
+        assert_eq!(app_request["params"], json!({"threadId": "thr-control-test"}));
+        let response = translator.from_server(&json!({
+            "jsonrpc": "2.0",
+            "id": app_request["id"].clone(),
+            "result": {"goal": null}
+        }));
+        assert_eq!(client_result(&response, 10), json!({"goal": null}));
+    }
+
+    #[test]
+    fn control_validates_goal_set_and_message_injection() {
+        let (translator, session) = initialized_session();
+        let goal = translator.from_client(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "session/control",
+            "params": {
+                "sessionId": session,
+                "_meta": {"codexAppServer": {"control": {
+                    "method": "thread/goal/set",
+                    "objective": "finish the integration",
+                    "status": "active",
+                    "tokenBudget": 12_000
+                }}}
+            }
+        }));
+        let goal_request = server_message(&goal, "thread/goal/set");
+        assert_eq!(
+            goal_request["params"],
+            json!({"threadId": "thr-control-test", "objective": "finish the integration", "status": "active", "tokenBudget": 12_000})
+        );
+
+        let injected = translator.from_client(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "session/control",
+            "params": {
+                "sessionId": "thr-control-test",
+                "_meta": {"codexAppServer": {"control": {
+                    "method": "thread/inject_items",
+                    "items": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "context"}]}]
+                }}}
+            }
+        }));
+        let inject_request = server_message(&injected, "thread/inject_items");
+        assert_eq!(inject_request["params"]["threadId"], "thr-control-test");
+        assert_eq!(inject_request["params"]["items"][0]["role"], "assistant");
+
+        let rejected = translator.from_client(&json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "session/control",
+            "params": {
+                "sessionId": "thr-control-test",
+                "_meta": {"codexAppServer": {"control": {
+                    "method": "thread/inject_items",
+                    "items": [{"type": "function_call", "name": "unsafe"}]
+                }}}
+            }
+        }));
+        assert_eq!(rejected.len(), 1);
+        match &rejected[0] {
+            Out::Client(message) => assert_eq!(message["error"]["code"], INVALID_PARAMS),
+            _ => panic!("expected invalid params response"),
+        }
+    }
+
+    #[test]
+    fn control_status_reports_subscription_and_replay_state() {
+        let (translator, session) = initialized_session();
+        let response = translator.from_client(&json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "session/control",
+            "params": {
+                "sessionId": session,
+                "_meta": {"codexAppServer": {"control": {"method": "status"}}}
+            }
+        }));
+        let result = client_result(&response, 14);
+        assert_eq!(result["subscription"], json!({"subscribed": true, "replaying": false}));
+        assert_eq!(result["turn"]["running"], false);
+    }
+
+    #[test]
+    fn goal_notifications_are_preserved_as_control_metadata() {
+        let (translator, session) = initialized_session();
+        let updates = translator.from_server(&json!({
+            "jsonrpc": "2.0",
+            "method": "thread/goal/updated",
+            "params": {"threadId": session, "turnId": "turn-1", "goal": {"objective": "ship"}}
+        }));
+        let update = updates
+            .iter()
+            .find_map(|message| match message {
+                Out::Client(message) if message["method"] == "session/update" => Some(message),
+                _ => None,
+            })
+            .expect("goal update");
+        assert_eq!(update["params"]["update"]["_meta"]["codexAppServer"]["threadGoalUpdated"]["objective"], "ship");
     }
 }

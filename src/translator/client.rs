@@ -50,7 +50,22 @@ impl State {
             "authMethods": [],
             "_meta": {
                 "steering": {"supported": true},
-                "codexAppServer": {"userAgent": self.user_agent, "testedVersion": crate::CODEX_TESTED_VERSION},
+                "codexAppServer": {
+                    "userAgent": self.user_agent,
+                    "testedVersion": crate::CODEX_TESTED_VERSION,
+                    "control": {
+                        "method": "session/control",
+                        "methods": [
+                            "status",
+                            "thread/goal/get",
+                            "thread/goal/set",
+                            "thread/goal/clear",
+                            "thread/read",
+                            "thread/inject_items"
+                        ],
+                        "injection": "message-items-only"
+                    }
+                },
             },
         })
     }
@@ -82,6 +97,7 @@ impl State {
                 }
                 out.push(self.send(Pending::ThreadList { client: id }, "thread/list", params));
             }
+            "session/control" => self.control(id, &p, out),
             "session/close" => {
                 let Some(sid) = s(&p, "sessionId").map(str::to_owned) else {
                     return out.push(Out::Client(err(&id, INVALID_PARAMS, "sessionId is required")));
@@ -245,10 +261,124 @@ impl State {
             return out.push(Out::Client(err(&id, INVALID_PARAMS, "sessionId is required")));
         };
         let mode = self.threads.get(&sid).map(|t| t.mode.clone()).unwrap_or_else(|| self.opts.default_mode.clone());
+        if let Some(t) = self.threads.get_mut(&sid) {
+            t.replaying = replay;
+        }
         let mut params = self.thread_params(p, &mode);
         params["threadId"] = json!(sid);
         params["excludeTurns"] = json!(!replay);
         out.push(self.send(Pending::ThreadResume { client: id, session: sid, mode, replay }, "thread/resume", params));
+    }
+
+    /// Handles the opt-in control extension used by external coordinators.
+    ///
+    /// The operation name is deliberately the app-server method name. This
+    /// keeps the bridge close to the native protocol while the allow-list
+    /// prevents an ACP client from sending arbitrary app-server RPCs.
+    fn control(&mut self, id: Value, p: &Value, out: &mut Vec<Out>) {
+        let Some(sid) = s(p, "sessionId").map(str::to_owned) else {
+            return out.push(Out::Client(err(&id, INVALID_PARAMS, "sessionId is required")));
+        };
+        let Some(control) = p.pointer("/_meta/codexAppServer/control").and_then(Value::as_object) else {
+            return out.push(Out::Client(err(&id, INVALID_PARAMS, "_meta.codexAppServer.control is required")));
+        };
+        let Some(method) = control.get("method").and_then(Value::as_str) else {
+            return out.push(Out::Client(err(&id, INVALID_PARAMS, "control.method is required")));
+        };
+        if method == "status" {
+            return self.control_status(&id, &sid, out);
+        }
+        if !self.threads.contains_key(&sid) {
+            return out.push(Out::Client(err(&id, INVALID_PARAMS, format!("unknown session {sid}"))));
+        }
+
+        let params = match method {
+            "thread/goal/get" | "thread/goal/clear" => json!({"threadId": sid}),
+            "thread/goal/set" => {
+                let mut params = json!({"threadId": sid});
+                for field in ["objective", "status", "tokenBudget"] {
+                    if let Some(value) = control.get(field) {
+                        let valid = match field {
+                            "objective" => value.is_string() || value.is_null(),
+                            "status" => value.as_str().is_some_and(|status| {
+                                matches!(
+                                    status,
+                                    "active" | "paused" | "blocked" | "usageLimited" | "budgetLimited" | "complete"
+                                )
+                            }),
+                            "tokenBudget" => value.is_i64() || value.is_u64() || value.is_null(),
+                            _ => false,
+                        };
+                        if !valid {
+                            return out.push(Out::Client(err(
+                                &id,
+                                INVALID_PARAMS,
+                                format!("control.{field} has an invalid value"),
+                            )));
+                        }
+                        params[field] = value.clone();
+                    }
+                }
+                params
+            }
+            "thread/read" => {
+                let mut params = json!({"threadId": sid});
+                if let Some(include_turns) = control.get("includeTurns") {
+                    if !include_turns.is_boolean() {
+                        return out.push(Out::Client(err(
+                            &id,
+                            INVALID_PARAMS,
+                            "control.includeTurns must be a boolean",
+                        )));
+                    }
+                    params["includeTurns"] = include_turns.clone();
+                }
+                params
+            }
+            "thread/inject_items" => {
+                let Some(items) = control.get("items").and_then(Value::as_array) else {
+                    return out.push(Out::Client(err(&id, INVALID_PARAMS, "control.items must be an array")));
+                };
+                // Keep this bridge to safe message history injection. Raw
+                // tool/function items are intentionally left to native
+                // app-server clients that can enforce their own policy.
+                if items.iter().any(|item| {
+                    item.get("type").and_then(Value::as_str) != Some("message")
+                        || !matches!(item.get("role").and_then(Value::as_str), Some("user" | "assistant"))
+                }) {
+                    return out.push(Out::Client(err(
+                        &id,
+                        INVALID_PARAMS,
+                        "control.items may contain only user or assistant message items",
+                    )));
+                }
+                json!({"threadId": sid, "items": items})
+            }
+            _ => {
+                return out.push(Out::Client(err(
+                    &id,
+                    INVALID_PARAMS,
+                    format!("unsupported control method {method:?}"),
+                )));
+            }
+        };
+        out.push(self.send(Pending::Control { client: id }, method, params));
+    }
+
+    fn control_status(&self, id: &Value, sid: &str, out: &mut Vec<Out>) {
+        let Some(t) = self.threads.get(sid) else {
+            return out.push(Out::Client(err(id, INVALID_PARAMS, format!("unknown session {sid}"))));
+        };
+        let pending_approvals = self.asked.values().filter(|asked| asked.thread == sid).count();
+        out.push(Out::Client(ok(
+            id,
+            json!({
+                "sessionId": sid,
+                "subscription": {"subscribed": true, "replaying": t.replaying},
+                "turn": {"id": t.turn, "starting": t.starting, "running": t.turn.is_some() || t.starting},
+                "pendingApprovals": pending_approvals,
+            }),
+        )));
     }
 
     fn session_fork(&mut self, id: Value, p: &Value, out: &mut Vec<Out>) {
