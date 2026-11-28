@@ -12,6 +12,10 @@ pub struct Mode {
     pub approval: &'static str,
     /// `SandboxMode` for `thread/start`.
     pub sandbox: &'static str,
+    /// `AskForApproval` when the host already sandboxes the app-server
+    /// (`Options::outer_sandbox`): Codex's own sandbox is off, so the mode keeps
+    /// its meaning through what Codex asks before.
+    pub outer_approval: &'static str,
 }
 
 /// The modes, in picker order. `read-only`, `agent` and `agent-full-access`
@@ -26,6 +30,7 @@ pub const MODES: [Mode; 4] = [
         description: "Asks before every command and every edit",
         approval: "untrusted",
         sandbox: "workspace-write",
+        outer_approval: "untrusted",
     },
     Mode {
         id: "read-only",
@@ -33,6 +38,7 @@ pub const MODES: [Mode; 4] = [
         description: "Reads files; asks before any edit or command that needs more",
         approval: "on-request",
         sandbox: "read-only",
+        outer_approval: "untrusted",
     },
     Mode {
         id: "agent",
@@ -40,6 +46,7 @@ pub const MODES: [Mode; 4] = [
         description: "Edits and runs commands in the workspace; asks to go outside it",
         approval: "on-request",
         sandbox: "workspace-write",
+        outer_approval: "on-request",
     },
     Mode {
         id: "agent-full-access",
@@ -47,6 +54,7 @@ pub const MODES: [Mode; 4] = [
         description: "Edits and runs anything without asking",
         approval: "never",
         sandbox: "danger-full-access",
+        outer_approval: "never",
     },
 ];
 
