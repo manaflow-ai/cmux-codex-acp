@@ -56,6 +56,18 @@ pub struct Options {
     /// session's `prompt-suggestions` option. Off: neither, and no extra
     /// model call.
     pub prompt_suggestions: bool,
+    /// The host runs the app-server inside its own sandbox (acpmux's macOS
+    /// Seatbelt profile). macOS refuses a sandbox inside a sandbox, so every
+    /// command Codex sandboxed itself would fail. On: a session's thread runs
+    /// with Codex's sandbox off (`danger-full-access`) in every mode, and each
+    /// mode keeps its meaning through its approval policy
+    /// ([`config::Mode::outer_approval`]): Ask and Read Only ask before every
+    /// edit and every command that is not a known-safe read, Agent asks on
+    /// request, full access never asks. The outer sandbox is what confines
+    /// them. Title and suggestion threads keep the read-only profile and ask
+    /// nothing, so a command one starts fails rather than runs. Off: today's
+    /// modes, unchanged.
+    pub outer_sandbox: bool,
 }
 
 impl Default for Options {
@@ -70,6 +82,7 @@ impl Default for Options {
             audio_input: false,
             generate_titles: true,
             prompt_suggestions: false,
+            outer_sandbox: false,
         }
     }
 }
@@ -334,6 +347,25 @@ impl State {
         }
     }
 
+    /// The approval policy a session in `mode` runs with.
+    pub(super) fn mode_approval(&self, mode: &config::Mode) -> &'static str {
+        if self.opts.outer_sandbox { mode.outer_approval } else { mode.approval }
+    }
+
+    /// A session's mode for a request: its approval policy and its sandbox
+    /// fields ([`Self::mode_sandbox`]), or, under an outer sandbox, Codex's
+    /// sandbox off (`danger-full-access`).
+    pub(super) fn session_mode(&self, mode: &config::Mode, key: &str, params: &mut Value) {
+        params["approvalPolicy"] = json!(self.mode_approval(mode));
+        if !self.opts.outer_sandbox {
+            self.mode_sandbox(mode, key, params);
+        } else if key == "sandbox" {
+            params["sandbox"] = json!("danger-full-access");
+        } else {
+            params[key] = json!({"type": "dangerFullAccess"});
+        }
+    }
+
     /// A thread's `config`: `base` (the MCP servers) and the read-only profile.
     pub(super) fn thread_config(&self, base: Option<Value>, params: &mut Value) {
         let mut cfg = base.unwrap_or_else(|| json!({}));
@@ -363,6 +395,18 @@ impl State {
         }
     }
 
+    /// Whether a session thread's start, resume or fork result shows it in
+    /// Read Only: [`Self::result_read_only`], or, under an outer sandbox, Read
+    /// Only's approval policy (Codex's own sandbox is off there).
+    pub(super) fn session_read_only(&self, r: &Value) -> bool {
+        if self.opts.outer_sandbox {
+            let read_only = config::mode("read-only").expect("read-only mode");
+            r.get("approvalPolicy").and_then(Value::as_str) == Some(read_only.outer_approval)
+        } else {
+            self.result_read_only(r)
+        }
+    }
+
     /// After a thread's start, resume or fork: a read-only session that Codex
     /// does not run read-only is moved into it. Codex ignores a resume's
     /// overrides for a thread it still has loaded, and managed requirements
@@ -370,7 +414,7 @@ impl State {
     /// read-only is checked: this never moves a thread to a wider mode than
     /// Codex has it in.
     pub(super) fn settle_read_only(&mut self, sid: &str, r: &Value, out: &mut Vec<Out>) {
-        if self.threads.get(sid).is_none_or(|t| t.mode != "read-only") || self.result_read_only(r) {
+        if self.threads.get(sid).is_none_or(|t| t.mode != "read-only") || self.session_read_only(r) {
             return;
         }
         if let Some(t) = self.threads.get_mut(sid) {
@@ -418,8 +462,8 @@ impl State {
             return;
         }
         let Some(mode) = config::mode(&t.mode) else { return };
-        let mut params = json!({"threadId": sid, "approvalPolicy": mode.approval});
-        self.mode_sandbox(mode, "sandboxPolicy", &mut params);
+        let mut params = json!({"threadId": sid});
+        self.session_mode(mode, "sandboxPolicy", &mut params);
         let t = self.threads.get_mut(sid).expect("checked above");
         t.applied_mode = t.mode.clone();
         t.mode_gen += 1;

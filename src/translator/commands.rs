@@ -813,8 +813,15 @@ impl State {
         let mut lines = vec![
             format!("**Model:** {model_id}"),
             format!("**Directory:** {}", t.map(|t| t.cwd.as_str()).unwrap_or("")),
-            format!("**Approval:** {}", mode.map_or("", |m| m.approval)),
-            format!("**Sandbox:** {}", mode.map_or("", |m| m.sandbox)),
+            format!("**Approval:** {}", mode.map_or("", |m| self.mode_approval(m))),
+            format!(
+                "**Sandbox:** {}",
+                match mode {
+                    Some(_) if self.opts.outer_sandbox => "danger-full-access (inside the host's sandbox)",
+                    Some(m) => m.sandbox,
+                    None => "",
+                }
+            ),
             format!("**Account:** {}", account_text(self.account.as_ref())),
             format!("**Session:** `{sid}`"),
             String::new(),

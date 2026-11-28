@@ -264,8 +264,8 @@ impl State {
 
     fn thread_params(&self, p: &Value, mode: &str) -> Value {
         let m = config::mode(mode).unwrap_or(&config::MODES[2]);
-        let mut params = json!({"approvalPolicy": m.approval});
-        self.mode_sandbox(m, "sandbox", &mut params);
+        let mut params = json!({});
+        self.session_mode(m, "sandbox", &mut params);
         if let Some(cwd) = p.get("cwd").filter(|c| c.is_string()) {
             params["cwd"] = cwd.clone();
         }
@@ -413,8 +413,7 @@ impl State {
         // drop the user's own sandbox settings.
         let mode_changed = !self.mode_settled(&sid);
         if mode_changed && let Some(mode) = config::mode(&t.mode) {
-            params["approvalPolicy"] = json!(mode.approval);
-            self.mode_sandbox(mode, "sandboxPolicy", &mut params);
+            self.session_mode(mode, "sandboxPolicy", &mut params);
         }
         if !t.model.is_empty() {
             params["model"] = json!(t.model);

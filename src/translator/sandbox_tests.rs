@@ -551,3 +551,104 @@ fn a_resumed_or_forked_thread_gets_the_persons_entry_too() {
         assert_eq!(request["params"]["config"]["mcp_servers.cmux.command"], "/opt/cmux", "{method}: {request}");
     }
 }
+
+/// A translator under an outer sandbox (`Options::outer_sandbox`), past
+/// `initialize` and `model/list`, new sessions starting in `mode`.
+fn outer(mode: &str) -> Translator {
+    let translator = Translator::new(Options { default_mode: mode.into(), outer_sandbox: true, ..Options::default() });
+    let init = server_request(translator.start(), "initialize")["id"].clone();
+    let list = server_request(
+        translator.from_server(&json!({"jsonrpc": "2.0", "id": init, "result": {"userAgent": CURRENT}})),
+        "model/list",
+    )["id"]
+        .clone();
+    translator.from_server(&json!({"jsonrpc": "2.0", "id": list, "result": {"data": []}}));
+    translator
+}
+
+const OUTER_APPROVAL: [(&str, &str); 4] =
+    [("ask", "untrusted"), ("read-only", "untrusted"), ("agent", "on-request"), ("agent-full-access", "never")];
+
+#[test]
+fn under_an_outer_sandbox_every_mode_starts_with_codexs_sandbox_off() {
+    for (mode, approval) in OUTER_APPROVAL {
+        let translator = outer(mode);
+        let start = server_request(
+            translator.from_client(&json!({"jsonrpc": "2.0", "id": 1, "method": "session/new",
+                "params": {"cwd": "/w", "mcpServers": []}})),
+            "thread/start",
+        );
+        let params = &start["params"];
+        assert_eq!(params["sandbox"], "danger-full-access", "{mode}: {params}");
+        assert!(params.get("permissions").is_none(), "{mode}: {params}");
+        assert_eq!(params["approvalPolicy"], approval, "{mode}: {params}");
+    }
+}
+
+#[test]
+fn under_an_outer_sandbox_a_mode_change_sends_its_approval_with_the_sandbox_off() {
+    for (mode, approval) in OUTER_APPROVAL {
+        let start_in = if mode == "agent" { "ask" } else { "agent" };
+        let translator = outer(start_in);
+        new_session(&translator, json!([]));
+        let update = server_request(set_mode(&translator, mode), "thread/settings/update");
+        let params = &update["params"];
+        assert_eq!(params["approvalPolicy"], approval, "{mode}: {params}");
+        assert_eq!(params["sandboxPolicy"]["type"], "dangerFullAccess", "{mode}: {params}");
+        assert!(params.get("permissions").is_none(), "{mode}: {params}");
+    }
+}
+
+#[test]
+fn under_an_outer_sandbox_a_read_only_thread_in_its_approval_is_not_sent_again() {
+    let translator = outer("read-only");
+    let start = server_request(
+        translator.from_client(&json!({"jsonrpc": "2.0", "id": 1, "method": "session/new",
+            "params": {"cwd": "/w", "mcpServers": []}})),
+        "thread/start",
+    );
+    // Codex starts it as asked: nothing more to send.
+    let outs = translator.from_server(&json!({"jsonrpc": "2.0", "id": start["id"], "result": {
+        "thread": {"id": "t", "cwd": "/w"}, "approvalPolicy": "untrusted", "sandbox": {"type": "dangerFullAccess"}}}));
+    assert!(server_requests(&outs, "thread/settings/update").is_empty(), "{outs:?}");
+    let resume = |view: Value| {
+        let request = resume_request(&translator);
+        answer_resume(&translator, &request, view)
+    };
+    // Codex has it in Read Only's approval with its sandbox off: settled.
+    let outs = resume(json!({"approvalPolicy": "untrusted", "sandbox": {"type": "dangerFullAccess"}}));
+    assert!(server_requests(&outs, "thread/settings/update").is_empty(), "{outs:?}");
+    // Codex kept a wider approval: moved into Read Only once.
+    let outs = resume(json!({"approvalPolicy": "on-request", "sandbox": {"type": "dangerFullAccess"}}));
+    let update = server_request(outs, "thread/settings/update");
+    assert_eq!(update["params"]["approvalPolicy"], "untrusted", "{update}");
+    assert_eq!(update["params"]["sandboxPolicy"]["type"], "dangerFullAccess", "{update}");
+}
+
+#[test]
+fn under_an_outer_sandbox_titles_still_run_read_only_and_ask_nothing() {
+    let translator = outer("read-only");
+    new_session(&translator, json!([]));
+    let id = id_of(&translator);
+    let mut outs = Vec::new();
+    translator.state.lock().unwrap().generate_title("t", Some("fix the build".into()), &mut outs);
+    let start = server_request(outs, "thread/start");
+    assert_eq!(start["params"]["approvalPolicy"], "never", "{start}");
+    assert_eq!(start["params"]["permissions"], id, "{start}");
+    let r = json!({"thread": {"id": "title", "cwd": "/w"}, "approvalPolicy": "never",
+        "sandbox": {"type": "readOnly"}, "activePermissionProfile": {"id": id}});
+    let outs = translator.from_server(&json!({"jsonrpc": "2.0", "id": start["id"], "result": r}));
+    assert!(!server_requests(&outs, "turn/start").is_empty(), "no title turn: {outs:?}");
+}
+
+#[test]
+fn without_an_outer_sandbox_the_modes_are_unchanged() {
+    let translator = translator(CURRENT, "agent");
+    let params = new_session(&translator, json!([]));
+    assert_eq!(params["sandbox"], "workspace-write", "{params}");
+    assert_eq!(params["approvalPolicy"], "on-request", "{params}");
+    let outs = set_mode(&translator, "ask");
+    let params = &server_requests(&outs, "thread/settings/update")[0]["params"];
+    assert_eq!(params["approvalPolicy"], "untrusted", "{params}");
+    assert_eq!(params["sandboxPolicy"]["type"], "workspaceWrite", "{params}");
+}
