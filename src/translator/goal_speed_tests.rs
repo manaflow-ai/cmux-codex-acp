@@ -53,9 +53,12 @@ fn a_message_during_an_autonomous_goal_turn_steers_that_turn() {
 fn a_second_ordinary_prompt_still_does_not_replace_its_inflight_prompt() {
     let translator = setup();
     let first = request(send(&translator), "turn/start");
+    // The second waits behind the first (queued, not refused, and no second turn/start).
     let duplicate = send(&translator);
-    assert!(duplicate.iter().any(|out| matches!(out, Out::Client(msg) if msg.get("error").is_some())));
+    assert!(duplicate.iter().all(|out| !matches!(out, Out::Client(msg) if msg.get("error").is_some())));
+    assert!(duplicate.iter().all(|out| !matches!(out, Out::Server(msg) if msg["method"] == "turn/start")));
     assert_eq!(translator.lock().threads["t"].prompt, Some(json!(10)));
+    assert_eq!(translator.lock().threads["t"].queued_prompts.len(), 1);
     assert!(first["id"].is_number());
 }
 
