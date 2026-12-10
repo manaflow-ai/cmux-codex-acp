@@ -230,6 +230,12 @@ struct Thread {
     cancel_pending: bool,
     /// Steers that arrived before the turn had an id: (ACP request, input).
     queued_steers: Vec<(Value, Vec<Value>)>,
+    /// Prompts (not steers) that arrived while a turn ran: (ACP request id, its params). Each
+    /// starts, in order, once the thread is idle (`State::start_queued_prompts`), instead of
+    /// being refused: a message an agent forwards mid-turn waits for the turn, as Claude Code's
+    /// do, and never stops the chat (2026-12-10: a long-running Codex chat stopped on "a turn is
+    /// already running in this session" when a forwarded message reached it mid-turn).
+    queued_prompts: std::collections::VecDeque<(Value, Value)>,
     /// Agent message and reasoning items that streamed deltas.
     streamed: HashSet<String>,
     /// Running tool items -> their `tool_call` fields at start (a file
@@ -285,6 +291,19 @@ struct Thread {
     suggest_turn: Option<String>,
     /// The client shows a suggestion of this session's.
     suggestion_shown: bool,
+}
+
+impl Thread {
+    /// A turn runs or is starting, or the thread waits on a plan review or a goal prompt: a new
+    /// prompt waits for it (`queued_prompts`).
+    fn busy(&self) -> bool {
+        self.turn.is_some()
+            || self.starting
+            || self.plan_review.is_some()
+            || self.goal_prompt.is_some()
+            || self.prompt.is_some()
+            || !self.after_mode.is_empty()
+    }
 }
 
 struct State {
@@ -557,6 +576,7 @@ impl Translator {
         let mut st = self.lock();
         let mut out = Vec::new();
         st.client(msg, &mut out);
+        st.start_queued_prompts(&mut out);
         out
     }
 
@@ -565,6 +585,7 @@ impl Translator {
         let mut st = self.lock();
         let mut out = Vec::new();
         st.server(msg, &mut out);
+        st.start_queued_prompts(&mut out);
         out
     }
 
@@ -612,6 +633,9 @@ impl Translator {
                 fail(&id, &mut out);
             }
             for (id, _) in t.queued_steers.drain(..) {
+                fail(&id, &mut out);
+            }
+            for (id, _) in t.queued_prompts.drain(..) {
                 fail(&id, &mut out);
             }
             t.turn = None;
@@ -915,6 +939,54 @@ mod tests {
         (result, notices)
     }
 
+    /// A prompt that reaches a thread mid-turn waits for the turn and then starts, instead of
+    /// being refused with "a turn is already running in this session" (2026-12-10:
+    /// a long-running Codex chat stopped when a forwarded message reached it mid-turn).
+    #[test]
+    fn a_prompt_mid_turn_waits_for_the_turn_and_then_starts() {
+        let translator = with_two_models(&["text"], None);
+        {
+            let mut state = translator.state.lock().unwrap();
+            let t = state.threads.get_mut("t").unwrap();
+            (t.turn, t.prompt) = (Some("turn-1".into()), Some(json!(1)));
+        }
+        let outs = translator.from_client(&json!({"jsonrpc": "2.0", "id": 9, "method": "session/prompt",
+            "params": {"sessionId": "t", "prompt": [{"type": "text", "text": "a forwarded message"}]}}));
+        assert!(
+            outs.iter().all(|o| !matches!(o, Out::Client(m) if m.get("error").is_some())),
+            "refused mid-turn: {outs:?}"
+        );
+        assert!(outs.iter().all(|o| !matches!(o, Out::Server(m) if m["method"] == "turn/start")));
+        let outs = translator.from_server(&json!({"jsonrpc": "2.0", "method": "turn/completed",
+            "params": {"threadId": "t", "turn": {"id": "turn-1", "status": "completed"}}}));
+        let start = outs.iter().find_map(|o| match o {
+            Out::Server(m) if m["method"] == "turn/start" => Some(m["params"].clone()),
+            _ => None,
+        });
+        let start = start.unwrap_or_else(|| panic!("no turn/start after the turn ended: {outs:?}"));
+        assert_eq!(start["input"][0]["text"], "a forwarded message");
+        // The first turn's prompt was answered, the queued one now runs.
+        assert!(outs.iter().any(|o| matches!(o, Out::Client(m) if m["id"] == 1 && m.get("result").is_some())));
+        assert_eq!(translator.state.lock().unwrap().threads["t"].prompt, Some(json!(9)));
+    }
+
+    /// A Stop ends the prompts waiting behind the turn, answered `cancelled`.
+    #[test]
+    fn a_stop_cancels_the_prompts_waiting_behind_the_turn() {
+        let translator = with_two_models(&["text"], None);
+        translator.state.lock().unwrap().threads.get_mut("t").unwrap().turn = Some("turn-1".into());
+        translator.from_client(&json!({"jsonrpc": "2.0", "id": 9, "method": "session/prompt",
+            "params": {"sessionId": "t", "prompt": [{"type": "text", "text": "later"}]}}));
+        let outs = translator.from_client(&json!({"jsonrpc": "2.0", "method": "session/cancel",
+            "params": {"sessionId": "t"}}));
+        assert!(
+            outs.iter()
+                .any(|o| matches!(o, Out::Client(m) if m["id"] == 9 && m["result"]["stopReason"] == "cancelled")),
+            "{outs:?}"
+        );
+        assert!(translator.state.lock().unwrap().threads["t"].queued_prompts.is_empty());
+    }
+
     const VOICE: &str = "UklGRg==";
 
     fn text_and_audio() -> Value {
@@ -954,7 +1026,11 @@ mod tests {
         translator.state.lock().unwrap().threads.get_mut("t").unwrap().starting = false;
         let outs = translator.from_client(&json!({"jsonrpc": "2.0", "id": 9, "method": "session/prompt",
             "params": {"sessionId": "t", "prompt": text_and_audio(), "_meta": {"steer": true}}}));
-        assert!(outs.iter().all(|o| !matches!(o, Out::Client(m) if m["method"] == "session/update")));
+        // The refused steer (no turn) gives no notice; prompt 7, which waited for the start, now
+        // starts and gives its own.
+        assert!(outs.iter().all(|o| !matches!(o, Out::Client(m)
+            if m["method"] == "session/update" && m["params"]["update"]["messageId"] == "audio-dropped-9")));
+        assert!(outs.iter().any(|o| matches!(o, Out::Server(m) if m["method"] == "turn/start")));
     }
 
     #[test]

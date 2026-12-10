@@ -394,9 +394,12 @@ impl State {
                 ));
             }
         }
-        let t = self.threads.get(&sid).expect("checked above");
-        if t.turn.is_some() || t.starting || t.plan_review.is_some() || t.goal_prompt.is_some() {
-            return out.push(Out::Client(err(&id, INTERNAL, "a turn is already running in this session")));
+        // A turn runs: the prompt waits for it and starts when the thread is idle
+        // (`start_queued_prompts`), never refused.
+        if self.threads.get(&sid).is_some_and(Thread::busy) {
+            let t = self.threads.get_mut(&sid).expect("checked above");
+            t.queued_prompts.push_back((id, p.clone()));
+            return;
         }
         // The person wrote their next prompt: the suggestion for it is gone.
         self.clear_suggestion(&sid, out);
@@ -444,8 +447,33 @@ impl State {
         out.push(self.send(Pending::TurnStart { client: id, thread: sid, input }, "turn/start", params));
     }
 
+    /// Starts the prompts that waited for a turn, oldest first, on every thread that is idle
+    /// now. One that starts a turn makes the thread busy again; the rest wait for that one.
+    pub(super) fn start_queued_prompts(&mut self, out: &mut Vec<Out>) {
+        let ready: Vec<String> = self
+            .threads
+            .iter()
+            .filter(|(_, t)| !t.queued_prompts.is_empty() && !t.busy())
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        for sid in ready {
+            while let Some(t) = self.threads.get_mut(&sid)
+                && !t.busy()
+                && let Some((id, params)) = t.queued_prompts.pop_front()
+            {
+                self.prompt(id, &params, out);
+            }
+        }
+    }
+
     /// Interrupts the session's turn and its subagents' turns.
     pub(super) fn cancel(&mut self, sid: &str, out: &mut Vec<Out>) {
+        // A Stop ends the prompts waiting behind the turn too.
+        if let Some(t) = self.threads.get_mut(sid) {
+            for (id, _) in t.queued_prompts.drain(..) {
+                out.push(Out::Client(ok(&id, json!({"stopReason": "cancelled"}))));
+            }
+        }
         self.end_command_prompts(sid, "cancelled", out);
         // A recovery read must never deliver the message after cancellation.
         for pending in self.pending.values_mut() {
