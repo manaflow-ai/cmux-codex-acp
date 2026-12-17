@@ -153,11 +153,17 @@ enum Pending {
         wait: commands::CommandWait,
     },
     /// `thread/settings/update` of a session's mode, the thread's `nth`:
-    /// on an error of the latest one the mode counts as not applied, so the
-    /// next turn sends it again. An older one's answer changes nothing.
+    /// for a client pick (`client: Some(_)`), the ACP request is answered once
+    /// Codex accepts or refuses it, and a refusal restores the previous
+    /// confirmed mode unless Codex does not implement `thread/settings/update`.
+    /// For an internal reconcile (`client: None`, e.g. `settle_read_only`), a
+    /// refusal leaves the mode unapplied so the next turn sends it again. An
+    /// older update's answer never overrides a newer pick.
     ModeApply {
         thread: String,
         nth: u64,
+        mode: String,
+        client: Option<ModeClient>,
     },
     /// A prompt suggestion's ask for `thread`'s `turn` (`suggestions.rs`).
     Suggest {
@@ -204,12 +210,32 @@ enum Shape {
     Whole,
 }
 
+/// Which ACP request asked for a mode change, answered once Codex accepts
+/// or refuses `thread/settings/update`.
+#[derive(Debug, Clone)]
+pub(super) enum ModeClient {
+    SetMode(Value),
+    SetConfigOption(Value),
+}
+
+impl ModeClient {
+    pub(super) fn id(&self) -> &Value {
+        match self {
+            Self::SetMode(id) | Self::SetConfigOption(id) => id,
+        }
+    }
+}
+
 /// One Codex thread: an ACP session, or a subagent of one.
 #[derive(Debug, Default)]
 struct Thread {
     /// The parent thread when this is a subagent.
     parent: Option<String>,
     mode: String,
+    /// The last mode Codex confirmed on this thread (at thread start/resume/fork
+    /// or once `thread/settings/update` or `turn/start` succeeded): restored
+    /// when Codex refuses a client mode switch.
+    confirmed_mode: String,
     /// The mode the app-server applies now (set at thread start and on each
     /// turn that changed it): a turn sends approval and sandbox overrides
     /// only when `mode` differs, so the user's own sandbox settings (extra
@@ -476,18 +502,44 @@ impl State {
     /// yet and no update of it is on its way, so whatever runs next (a turn,
     /// a review, a goal's turns) runs in it.
     pub(super) fn apply_mode(&mut self, sid: &str, out: &mut Vec<Out>) {
+        self.apply_mode_for(sid, None, out);
+    }
+
+    /// Sends the session's mode to Codex, answering `client` once Codex accepts
+    /// or refuses `thread/settings/update`.
+    pub(super) fn apply_mode_for(&mut self, sid: &str, client: Option<ModeClient>, out: &mut Vec<Out>) {
         let Some(t) = self.threads.get(sid) else { return };
-        if t.mode == t.applied_mode {
+        if client.is_none() && t.mode == t.applied_mode {
             return;
         }
         let Some(mode) = config::mode(&t.mode) else { return };
+        let mode_id = t.mode.clone();
         let mut params = json!({"threadId": sid});
         self.session_mode(mode, "sandboxPolicy", &mut params);
         let t = self.threads.get_mut(sid).expect("checked above");
-        t.applied_mode = t.mode.clone();
+        t.applied_mode = mode_id.clone();
         t.mode_gen += 1;
-        let pending = Pending::ModeApply { thread: sid.to_owned(), nth: t.mode_gen };
+        let pending = Pending::ModeApply { thread: sid.to_owned(), nth: t.mode_gen, mode: mode_id, client };
         out.push(self.send(pending, "thread/settings/update", params));
+    }
+
+    /// Answers a client `session/set_mode` or `session/set_config_option` (`mode`)
+    /// request and publishes the corresponding session updates.
+    pub(super) fn finish_mode_client(&self, sid: &str, mode: &str, client: ModeClient, out: &mut Vec<Out>) {
+        match client {
+            ModeClient::SetMode(id) => {
+                out.push(Out::Client(ok(&id, json!({}))));
+                out.push(update(sid, json!({"sessionUpdate": "current_mode_update", "currentModeId": mode})));
+                out.push(update(
+                    sid,
+                    json!({"sessionUpdate": "config_option_update", "configOptions": self.config_options(sid)}),
+                ));
+            }
+            ModeClient::SetConfigOption(id) => {
+                out.push(Out::Client(ok(&id, json!({"configOptions": self.config_options(sid)}))));
+                out.push(update(sid, json!({"sessionUpdate": "current_mode_update", "currentModeId": mode})));
+            }
+        }
     }
 
     /// Whether this app-server takes audio input: the caller opted in and the
@@ -620,6 +672,7 @@ impl Translator {
                 | Pending::Ack { client }
                 | Pending::Command { client, .. }
                 | Pending::TurnStart { client, .. } => fail(&client, &mut out),
+                Pending::ModeApply { client: Some(client), .. } => fail(client.id(), &mut out),
                 _ => {}
             }
         }
@@ -708,11 +761,14 @@ impl State {
 
     fn config_options(&self, thread: &str) -> Value {
         let t = self.threads.get(thread);
+        let mode = t
+            .map(|t| if t.confirmed_mode.is_empty() { t.mode.as_str() } else { t.confirmed_mode.as_str() })
+            .unwrap_or(config::DEFAULT_MODE);
         let mut options = config::config_options(
             &self.models,
             t.map(|t| t.model.as_str()).unwrap_or(""),
             t.map(|t| t.effort.as_str()).unwrap_or(config::DEFAULT_EFFORT),
-            t.map(|t| t.mode.as_str()).unwrap_or(config::DEFAULT_MODE),
+            mode,
         );
         if let Some(list) = options.as_array_mut() {
             list.push(self.collaboration_option(thread));
@@ -729,9 +785,12 @@ impl State {
     /// The `session/new`/`load`/`fork` result for a thread.
     fn session_result(&self, thread: &str, extra: Value) -> Value {
         let t = self.threads.get(thread);
+        let mode = t
+            .map(|t| if t.confirmed_mode.is_empty() { t.mode.as_str() } else { t.confirmed_mode.as_str() })
+            .unwrap_or(config::DEFAULT_MODE);
         let mut r = json!({
             "sessionId": thread,
-            "modes": config::modes_value(t.map(|t| t.mode.as_str()).unwrap_or(config::DEFAULT_MODE)),
+            "modes": config::modes_value(mode),
             "models": config::models_value(&self.models, &self.model_of(thread)),
             "configOptions": self.config_options(thread),
         });
@@ -788,6 +847,7 @@ impl State {
             t.cwd = cwd;
         }
         t.applied_mode = mode.clone();
+        t.confirmed_mode = mode.clone();
         t.mode = mode;
         t.model = model;
         t.effort = effort;

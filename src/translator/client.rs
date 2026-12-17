@@ -119,17 +119,7 @@ impl State {
                 let (Some(sid), Some(mode)) = (s(&p, "sessionId"), s(&p, "modeId")) else {
                     return out.push(Out::Client(err(&id, INVALID_PARAMS, "sessionId and modeId are required")));
                 };
-                match self.set_mode(sid, mode, out) {
-                    Ok(()) => {
-                        out.push(Out::Client(ok(&id, json!({}))));
-                        out.push(update(sid, json!({"sessionUpdate": "current_mode_update", "currentModeId": mode})));
-                        out.push(update(
-                            sid,
-                            json!({"sessionUpdate": "config_option_update", "configOptions": self.config_options(sid)}),
-                        ));
-                    }
-                    Err(e) => out.push(Out::Client(err(&id, INVALID_PARAMS, e))),
-                }
+                self.set_mode(sid, mode, ModeClient::SetMode(id), out);
             }
             "session/set_model" => {
                 let (Some(sid), Some(model)) = (s(&p, "sessionId"), s(&p, "modelId")) else {
@@ -170,9 +160,11 @@ impl State {
                     }
                     return;
                 }
-                let result = if config_id == "mode" {
-                    self.set_mode(sid, &value, out)
-                } else if config_id == suggestions::OPTION {
+                if config_id == "mode" {
+                    self.set_mode(sid, &value, ModeClient::SetConfigOption(id), out);
+                    return;
+                }
+                let result = if config_id == suggestions::OPTION {
                     self.set_suggestions(sid, &value, out)
                 } else {
                     self.set_option(sid, config_id, &value)
@@ -180,12 +172,6 @@ impl State {
                 match result {
                     Ok(()) => {
                         out.push(Out::Client(ok(&id, json!({"configOptions": self.config_options(sid)}))));
-                        if config_id == "mode" {
-                            out.push(update(
-                                sid,
-                                json!({"sessionUpdate": "current_mode_update", "currentModeId": value}),
-                            ));
-                        }
                     }
                     Err(e) => out.push(Out::Client(err(&id, INVALID_PARAMS, e))),
                 }
@@ -202,16 +188,20 @@ impl State {
         }
     }
 
-    /// A mode pick. Codex gets it at once (`apply_mode`): a review, a goal's
-    /// turns or a plan's implementation started next runs in it too.
-    fn set_mode(&mut self, sid: &str, mode: &str, out: &mut Vec<Out>) -> Result<(), String> {
+    /// A mode pick. Codex gets it at once (`apply_mode_for`) and the client is
+    /// answered once Codex accepts or refuses `thread/settings/update`.
+    fn set_mode(&mut self, sid: &str, mode: &str, client: ModeClient, out: &mut Vec<Out>) {
         if config::mode(mode).is_none() {
-            return Err(format!("unknown mode {mode:?}"));
+            return out.push(Out::Client(err(client.id(), INVALID_PARAMS, format!("unknown mode {mode:?}"))));
         }
-        let t = self.threads.get_mut(sid).ok_or_else(|| format!("unknown session {sid}"))?;
-        t.mode = mode.to_owned();
-        self.apply_mode(sid, out);
-        Ok(())
+        let Some(current) = self.threads.get(sid).map(|t| t.mode.as_str()) else {
+            return out.push(Out::Client(err(client.id(), INVALID_PARAMS, format!("unknown session {sid}"))));
+        };
+        if current == mode && self.mode_settled(sid) {
+            return self.finish_mode_client(sid, mode, client, out);
+        }
+        self.threads.get_mut(sid).expect("checked above").mode = mode.to_owned();
+        self.apply_mode_for(sid, Some(client), out);
     }
 
     /// A model or effort pick; it applies from the next turn on (Codex takes

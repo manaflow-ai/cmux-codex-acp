@@ -76,16 +76,59 @@ impl State {
             Pending::ModelList | Pending::Ignore | Pending::GoalRead { .. } => {}
             Pending::Suggest { thread, turn, route } => self.suggestion_error(thread, turn, route, code, &message, out),
             Pending::SuggestTurn { fork } => self.suggestion_turn_error(fork, out),
-            Pending::ModeApply { thread, nth } => {
-                // The latest update refused: the next turn sends the mode with
-                // it, and work that waited for it fails. An older one refused
-                // changes nothing; the newer one decides.
-                let waiting = match self.threads.get_mut(&thread) {
-                    Some(t) if t.mode_gen == nth => {
-                        t.applied_mode.clear();
-                        std::mem::take(&mut t.after_mode)
+            Pending::ModeApply { thread, nth, mode, client } => {
+                let Some(latest) = self.threads.get(&thread).map(|t| t.mode_gen == nth) else {
+                    if let Some(c) = client {
+                        out.push(Out::Client(err(c.id(), INVALID_PARAMS, format!("unknown session {thread}"))));
                     }
-                    _ => Vec::new(),
+                    return;
+                };
+                // An older app-server without `thread/settings/update` still takes
+                // the mode on the next turn; answer the pick and leave `applied_mode`
+                // clear so `turn/start` carries it.
+                if let Some(c) = client {
+                    if code == METHOD_NOT_FOUND {
+                        let waiting = if latest {
+                            let t = self.threads.get_mut(&thread).expect("checked above");
+                            t.confirmed_mode = mode.clone();
+                            t.applied_mode.clear();
+                            std::mem::take(&mut t.after_mode)
+                        } else {
+                            Vec::new()
+                        };
+                        self.finish_mode_client(&thread, &mode, c, out);
+                        for (pending, _, _) in waiting {
+                            self.server_error(pending, e, out);
+                        }
+                        return;
+                    }
+                    // Codex refused the override (e.g. requirements.toml forbids
+                    // `danger-full-access`): answer the pick with Codex's error
+                    // and restore the previous confirmed mode if this is still
+                    // the latest pick.
+                    let waiting = if latest {
+                        let t = self.threads.get_mut(&thread).expect("checked above");
+                        t.mode = t.confirmed_mode.clone();
+                        t.applied_mode = t.confirmed_mode.clone();
+                        std::mem::take(&mut t.after_mode)
+                    } else {
+                        Vec::new()
+                    };
+                    out.push(Out::Client(err(c.id(), code, message)));
+                    for (pending, _, _) in waiting {
+                        self.server_error(pending, e, out);
+                    }
+                    return;
+                }
+                // Internal reconcile (`settle_read_only` / `send_in_mode`) refused:
+                // keep the target mode, clear `applied_mode` so the next turn sends
+                // it again, and fail work that waited for it.
+                let waiting = if latest {
+                    let t = self.threads.get_mut(&thread).expect("checked above");
+                    t.applied_mode.clear();
+                    std::mem::take(&mut t.after_mode)
+                } else {
+                    Vec::new()
                 };
                 for (pending, _, _) in waiting {
                     self.server_error(pending, e, out);
@@ -161,7 +204,17 @@ impl State {
                 out.push(self.send(Pending::ModelList, "model/list", json!({})));
                 self.drain_queued(out);
             }
-            Pending::ModeApply { thread, .. } => {
+            Pending::ModeApply { thread, mode, client, .. } => {
+                let Some(t) = self.threads.get_mut(&thread) else {
+                    if let Some(c) = client {
+                        out.push(Out::Client(err(c.id(), INVALID_PARAMS, format!("unknown session {thread}"))));
+                    }
+                    return;
+                };
+                t.confirmed_mode = mode.clone();
+                if let Some(c) = client {
+                    self.finish_mode_client(&thread, &mode, c, out);
+                }
                 if self.mode_settled(&thread) {
                     let waiting = self.threads.get_mut(&thread).map(|t| std::mem::take(&mut t.after_mode));
                     for (pending, method, params) in waiting.unwrap_or_default() {
@@ -205,14 +258,14 @@ impl State {
                     .threads
                     .get(&session)
                     .filter(|t| t.mode != mode || self.mode_on_its_way(&session))
-                    .map(|t| (t.mode.clone(), t.applied_mode.clone()));
+                    .map(|t| (t.mode.clone(), t.applied_mode.clone(), t.confirmed_mode.clone()));
                 let Some(sid) = self.adopt_thread(r, mode, effort) else {
                     return out.push(Out::Client(err(&client, INTERNAL, "thread/resume returned no thread")));
                 };
-                if let Some((mode, applied)) = picked.filter(|_| sid == session)
+                if let Some((mode, applied, confirmed)) = picked.filter(|_| sid == session)
                     && let Some(t) = self.threads.get_mut(&sid)
                 {
-                    (t.mode, t.applied_mode) = (mode, applied);
+                    (t.mode, t.applied_mode, t.confirmed_mode) = (mode, applied, confirmed);
                 } else {
                     self.settle_read_only(&sid, r, out);
                 }
@@ -278,7 +331,11 @@ impl State {
             }
             Pending::TurnStart { client: _, thread, .. } => {
                 let turn = r.pointer("/turn/id").and_then(Value::as_str).map(str::to_owned);
+                let mode_in_flight = self.mode_on_its_way(&thread);
                 let Some(t) = self.threads.get_mut(&thread) else { return };
+                if !mode_in_flight && !t.applied_mode.is_empty() {
+                    t.confirmed_mode = t.applied_mode.clone();
+                }
                 // The turn may have started and ended before this answer: then
                 // `turn/completed` already answered the prompt and cleared
                 // `starting`, and the finished turn must not be taken as running.
@@ -775,6 +832,8 @@ impl State {
         if fresh {
             t.parent = Some(parent.to_owned());
             if let Some((mode, model, effort)) = parent_model {
+                t.applied_mode = mode.clone();
+                t.confirmed_mode = mode.clone();
                 t.mode = mode;
                 t.model = model;
                 t.effort = effort;

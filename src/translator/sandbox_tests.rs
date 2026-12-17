@@ -181,16 +181,102 @@ fn switching_to_read_only_selects_the_profile_at_once_and_back_selects_the_sandb
     assert_eq!(params["sandboxPolicy"]["type"], "workspaceWrite");
 }
 
+fn client_answer(outs: &[Out], id: i64) -> Option<Value> {
+    outs.iter().find_map(|o| match o {
+        Out::Client(m) if m["id"] == id && m.get("method").is_none() => Some(m.clone()),
+        _ => None,
+    })
+}
+
+fn client_updates(outs: &[Out], kind: &str) -> Vec<Value> {
+    outs.iter()
+        .filter_map(|o| match o {
+            Out::Client(m) if m["method"] == "session/update" && m["params"]["update"]["sessionUpdate"] == kind => {
+                Some(m["params"]["update"].clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
-fn a_switch_codex_refused_goes_with_the_next_turn() {
+fn a_switch_on_an_older_server_without_settings_update_goes_with_the_next_turn() {
     let translator = translator(CURRENT, "agent");
     let id = profile_of(&new_session(&translator, json!([])));
-    let update = assert_selects_profile(&set_mode(&translator, "read-only"), &id);
-    translator.from_server(&json!({"jsonrpc": "2.0", "id": update["id"], "error": {"code": -32600, "message": "no"}}));
+    let outs = set_mode(&translator, "read-only");
+    assert!(client_answer(&outs, 2).is_none(), "answered before Codex replied: {outs:?}");
+    let update = assert_selects_profile(&outs, &id);
+    let outs = translator.from_server(&json!({"jsonrpc": "2.0", "id": update["id"],
+        "error": {"code": METHOD_NOT_FOUND, "message": "method not found"}}));
+    assert!(client_answer(&outs, 2).is_some_and(|a| a.get("result").is_some()), "{outs:?}");
     let params = turn(&translator);
     assert_eq!(params["permissions"], id, "turn/start: {params}");
     assert_eq!(params["approvalPolicy"], "on-request");
     assert!(params.get("sandboxPolicy").is_none(), "{params}");
+}
+
+#[test]
+fn a_refused_mode_switch_answers_with_codexs_error_and_keeps_the_previous_mode() {
+    let refusal = "invalid thread settings override: invalid value for `sandbox_mode`: `DangerFullAccess` is not in the allowed set [read-only, workspace-write] (set by /etc/codex/requirements.toml)";
+    for (req_id, request) in [
+        (
+            2,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "session/set_mode",
+            "params": {"sessionId": "t", "modeId": "agent-full-access"}}),
+        ),
+        (
+            2,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "session/set_config_option",
+            "params": {"sessionId": "t", "configId": "mode", "value": "agent-full-access"}}),
+        ),
+    ] {
+        let translator = translator(CURRENT, "agent");
+        new_session(&translator, json!([]));
+        let outs = translator.from_client(&request);
+        assert!(client_answer(&outs, req_id).is_none(), "answered before Codex replied: {outs:?}");
+        assert!(client_updates(&outs, "current_mode_update").is_empty(), "premature mode update: {outs:?}");
+        let update = server_request(outs, "thread/settings/update");
+        assert_eq!(update["params"]["sandboxPolicy"]["type"], "dangerFullAccess");
+        let outs = translator.from_server(&json!({"jsonrpc": "2.0", "id": update["id"],
+            "error": {"code": -32600, "message": refusal}}));
+        let reply = client_answer(&outs, req_id).expect("error answer for refused switch");
+        assert_eq!(reply["error"]["code"], -32600, "{reply}");
+        assert_eq!(reply["error"]["message"], refusal, "{reply}");
+        assert!(client_updates(&outs, "current_mode_update").is_empty(), "emitted update on refusal: {outs:?}");
+        // Session stays in its previous confirmed mode; the next turn does not resend the refused mode.
+        assert_eq!(translator.state.lock().unwrap().threads["t"].mode, "agent");
+        let params = turn(&translator);
+        assert!(params.get("sandboxPolicy").is_none() && params.get("approvalPolicy").is_none(), "{params}");
+    }
+}
+
+#[test]
+fn a_refused_second_switch_restores_the_first_confirmed_mode() {
+    let translator = translator(CURRENT, "agent");
+    let id = profile_of(&new_session(&translator, json!([])));
+    let first = assert_selects_profile(&set_mode(&translator, "read-only"), &id);
+    let second = server_request(
+        translator.from_client(&json!({"jsonrpc": "2.0", "id": 20, "method": "session/set_mode",
+            "params": {"sessionId": "t", "modeId": "agent-full-access"}})),
+        "thread/settings/update",
+    );
+    let outs = answer(&translator, &first, true);
+    assert!(client_answer(&outs, 2).is_some_and(|a| a.get("result").is_some()), "{outs:?}");
+    let outs = answer(&translator, &second, false);
+    assert!(client_answer(&outs, 20).is_some_and(|a| a.get("error").is_some()), "{outs:?}");
+    assert_eq!(translator.state.lock().unwrap().threads["t"].mode, "read-only");
+    let params = turn(&translator);
+    assert!(params.get("permissions").is_none() && params.get("sandboxPolicy").is_none(), "{params}");
+}
+
+#[test]
+fn server_closed_answers_an_inflight_mode_switch() {
+    let translator = translator(CURRENT, "agent");
+    new_session(&translator, json!([]));
+    let outs = set_mode(&translator, "agent-full-access");
+    assert!(client_answer(&outs, 2).is_none());
+    let outs = translator.server_closed("eof");
+    assert!(client_answer(&outs, 2).is_some_and(|a| a.get("error").is_some()), "{outs:?}");
 }
 
 /// The work a command prompt sent the app-server (`review/start`,
@@ -237,20 +323,47 @@ fn a_review_or_goal_starts_only_once_codex_took_the_mode() {
 #[test]
 fn a_review_or_goal_never_starts_in_the_old_mode() {
     for command in ["/review", "/goal tidy up"] {
+        // Work queued behind an in-flight mode switch fails if Codex refuses the switch.
         let translator = translator(CURRENT, "agent");
         let id = profile_of(&new_session(&translator, json!([])));
         let update = assert_selects_profile(&set_mode(&translator, "read-only"), &id);
+        let outs = translator.from_client(&json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {"sessionId": "t", "prompt": [{"type": "text", "text": command}]}}));
+        assert!(work(&outs).is_none(), "{command} started before Codex took the mode: {outs:?}");
+        let outs = answer(&translator, &update, false);
+        assert!(work(&outs).is_none(), "{command} started in the old mode: {outs:?}");
+        assert!(client_answer(&outs, 2).is_some_and(|a| a.get("error").is_some()), "{command}: {outs:?}");
+        let answer_ =
+            prompt_answer(&outs).unwrap_or_else(|| panic!("{command}: the prompt was not answered: {outs:?}"));
+        assert!(answer_.get("error").is_some(), "{command}: {answer_}");
+        let t = translator.state.lock().unwrap();
+        let t = &t.threads["t"];
+        assert!(t.prompt.is_none() && !t.starting, "{command}: {t:?}");
+    }
+    for command in ["/review", "/goal tidy up"] {
+        // When an internal read-only reconcile fails, the session keeps read-only and
+        // retries the profile before starting work, failing if refused again.
+        let translator = translator(CURRENT, "read-only");
+        let start = server_request(
+            translator.from_client(&json!({"jsonrpc": "2.0", "id": 1, "method": "session/new",
+                "params": {"cwd": "/w", "mcpServers": []}})),
+            "thread/start",
+        );
+        let id = profile_of(&start["params"]);
+        let outs = translator.from_server(&json!({"jsonrpc": "2.0", "id": start["id"], "result": {
+            "thread": {"id": "t", "cwd": "/w"}, "approvalPolicy": "on-request",
+            "sandbox": {"type": "readOnly"}, "activePermissionProfile": {"id": ":read-only"}}}));
+        let update = assert_selects_profile(&outs, &id);
         answer(&translator, &update, false);
-        // The command sends the mode again and waits for it.
         let outs = translator.from_client(&json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
             "params": {"sessionId": "t", "prompt": [{"type": "text", "text": command}]}}));
         assert!(work(&outs).is_none(), "{command} started before Codex took the mode: {outs:?}");
         let retry = assert_selects_profile(&outs, &id);
-        // Refused again: the prompt fails and nothing starts.
         let outs = answer(&translator, &retry, false);
         assert!(work(&outs).is_none(), "{command} started in the old mode: {outs:?}");
-        let answer = prompt_answer(&outs).unwrap_or_else(|| panic!("{command}: the prompt was not answered: {outs:?}"));
-        assert!(answer.get("error").is_some(), "{command}: {answer}");
+        let answer_ =
+            prompt_answer(&outs).unwrap_or_else(|| panic!("{command}: the prompt was not answered: {outs:?}"));
+        assert!(answer_.get("error").is_some(), "{command}: {answer_}");
         let t = translator.state.lock().unwrap();
         let t = &t.threads["t"];
         assert!(t.prompt.is_none() && !t.starting, "{command}: {t:?}");
