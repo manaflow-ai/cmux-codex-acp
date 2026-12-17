@@ -465,6 +465,26 @@ fn the_title_thread_runs_read_only_and_asks_nothing() {
 }
 
 #[test]
+fn the_title_turn_instructs_matching_the_users_language_and_script() {
+    let translator = translator(CURRENT, "agent");
+    let id = profile_of(&new_session(&translator, json!([])));
+    let mut outs = Vec::new();
+    translator.state.lock().unwrap().generate_title(
+        "t",
+        Some("cmux 2.0の日本語ローカライズを確認したい".into()),
+        &mut outs,
+    );
+    let start = server_request(outs, "thread/start");
+    let outs = translator.from_server(&json!({"jsonrpc": "2.0", "id": start["id"], "result": {
+        "thread": {"id": "title", "cwd": "/w"}, "approvalPolicy": "never",
+        "sandbox": {"type": "readOnly"}, "activePermissionProfile": {"id": id}}}));
+    let turn = server_request(outs, "turn/start");
+    let text = turn["params"]["input"][0]["text"].as_str().expect("title prompt text");
+    assert!(text.contains("same language and script"), "{text}");
+    assert!(text.contains("cmux 2.0の日本語ローカライズを確認したい"), "{text}");
+}
+
+#[test]
 fn an_app_server_without_the_profile_check_keeps_the_sandbox_mode() {
     // Before 0.136.0 a deny entry did not keep a rules-allowed command in the
     // sandbox, and `extends` arrived in 0.133.0: such a server gets today's form.
