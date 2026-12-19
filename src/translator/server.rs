@@ -88,15 +88,23 @@ impl State {
                 // clear so `turn/start` carries it.
                 if let Some(c) = client {
                     if code == METHOD_NOT_FOUND {
-                        let waiting = if latest {
+                        let (emit_updates, waiting) = {
                             let t = self.threads.get_mut(&thread).expect("checked above");
-                            t.confirmed_mode = mode.clone();
-                            t.applied_mode.clear();
-                            std::mem::take(&mut t.after_mode)
-                        } else {
-                            Vec::new()
+                            let fresh = nth >= t.confirmed_gen;
+                            if fresh {
+                                t.confirmed_mode = mode.clone();
+                                t.confirmed_applied = false;
+                                t.confirmed_gen = nth;
+                            }
+                            let waiting = if latest {
+                                t.applied_mode.clear();
+                                std::mem::take(&mut t.after_mode)
+                            } else {
+                                Vec::new()
+                            };
+                            (fresh, waiting)
                         };
-                        self.finish_mode_client(&thread, &mode, c, out);
+                        self.finish_mode_client(&thread, &mode, c, emit_updates, out);
                         for (pending, _, _) in waiting {
                             self.server_error(pending, e, out);
                         }
@@ -104,12 +112,16 @@ impl State {
                     }
                     // Codex refused the override (e.g. requirements.toml forbids
                     // `danger-full-access`): answer the pick with Codex's error
-                    // and restore the previous confirmed mode if this is still
-                    // the latest pick.
+                    // and restore the previous confirmed mode (preserving whether
+                    // it was actually applied) if this is still the latest pick.
                     let waiting = if latest {
                         let t = self.threads.get_mut(&thread).expect("checked above");
                         t.mode = t.confirmed_mode.clone();
-                        t.applied_mode = t.confirmed_mode.clone();
+                        if t.confirmed_applied {
+                            t.applied_mode = t.confirmed_mode.clone();
+                        } else {
+                            t.applied_mode.clear();
+                        }
                         std::mem::take(&mut t.after_mode)
                     } else {
                         Vec::new()
@@ -204,16 +216,21 @@ impl State {
                 out.push(self.send(Pending::ModelList, "model/list", json!({})));
                 self.drain_queued(out);
             }
-            Pending::ModeApply { thread, mode, client, .. } => {
+            Pending::ModeApply { thread, nth, mode, client } => {
                 let Some(t) = self.threads.get_mut(&thread) else {
                     if let Some(c) = client {
                         out.push(Out::Client(err(c.id(), INVALID_PARAMS, format!("unknown session {thread}"))));
                     }
                     return;
                 };
-                t.confirmed_mode = mode.clone();
+                let fresh = nth >= t.confirmed_gen;
+                if fresh {
+                    t.confirmed_mode = mode.clone();
+                    t.confirmed_applied = true;
+                    t.confirmed_gen = nth;
+                }
                 if let Some(c) = client {
-                    self.finish_mode_client(&thread, &mode, c, out);
+                    self.finish_mode_client(&thread, &mode, c, fresh, out);
                 }
                 if self.mode_settled(&thread) {
                     let waiting = self.threads.get_mut(&thread).map(|t| std::mem::take(&mut t.after_mode));
@@ -254,18 +271,25 @@ impl State {
                 let effort = self.threads.get(&session).map(|t| t.effort.clone());
                 // A mode picked while the resume was on its way stays the
                 // session's, and its own update settles it.
-                let picked = self
-                    .threads
-                    .get(&session)
-                    .filter(|t| t.mode != mode || self.mode_on_its_way(&session))
-                    .map(|t| (t.mode.clone(), t.applied_mode.clone(), t.confirmed_mode.clone()));
+                let picked =
+                    self.threads.get(&session).filter(|t| t.mode != mode || self.mode_on_its_way(&session)).map(|t| {
+                        (
+                            t.mode.clone(),
+                            t.applied_mode.clone(),
+                            t.confirmed_mode.clone(),
+                            t.confirmed_applied,
+                            t.confirmed_gen,
+                        )
+                    });
                 let Some(sid) = self.adopt_thread(r, mode, effort) else {
                     return out.push(Out::Client(err(&client, INTERNAL, "thread/resume returned no thread")));
                 };
-                if let Some((mode, applied, confirmed)) = picked.filter(|_| sid == session)
+                if let Some((mode, applied, confirmed, confirmed_applied, confirmed_gen)) =
+                    picked.filter(|_| sid == session)
                     && let Some(t) = self.threads.get_mut(&sid)
                 {
-                    (t.mode, t.applied_mode, t.confirmed_mode) = (mode, applied, confirmed);
+                    (t.mode, t.applied_mode, t.confirmed_mode, t.confirmed_applied, t.confirmed_gen) =
+                        (mode, applied, confirmed, confirmed_applied, confirmed_gen);
                 } else {
                     self.settle_read_only(&sid, r, out);
                 }
@@ -335,6 +359,8 @@ impl State {
                 let Some(t) = self.threads.get_mut(&thread) else { return };
                 if !mode_in_flight && !t.applied_mode.is_empty() {
                     t.confirmed_mode = t.applied_mode.clone();
+                    t.confirmed_applied = true;
+                    t.confirmed_gen = t.mode_gen;
                 }
                 // The turn may have started and ended before this answer: then
                 // `turn/completed` already answered the prompt and cleared
@@ -832,8 +858,11 @@ impl State {
         if fresh {
             t.parent = Some(parent.to_owned());
             if let Some((mode, model, effort)) = parent_model {
-                t.applied_mode = mode.clone();
+                // Leave `applied_mode` empty until a child-specific update or turn
+                // confirms it: the parent's mode may still be pending or differ
+                // from what the child thread actually started with.
                 t.confirmed_mode = mode.clone();
+                t.confirmed_applied = false;
                 t.mode = mode;
                 t.model = model;
                 t.effort = effort;

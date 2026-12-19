@@ -236,6 +236,13 @@ struct Thread {
     /// or once `thread/settings/update` or `turn/start` succeeded): restored
     /// when Codex refuses a client mode switch.
     confirmed_mode: String,
+    /// Whether `confirmed_mode` is known to be applied on Codex. Cleared when
+    /// `settle_read_only` finds Codex in another profile, when a subagent is
+    /// first discovered, or when `thread/settings/update` is unsupported.
+    confirmed_applied: bool,
+    /// Generation (`mode_gen`) of the latest confirmed mode update, so a
+    /// delayed answer to an older switch cannot overwrite a newer confirmation.
+    confirmed_gen: u64,
     /// The mode the app-server applies now (set at thread start and on each
     /// turn that changed it): a turn sends approval and sandbox overrides
     /// only when `mode` differs, so the user's own sandbox settings (extra
@@ -464,6 +471,7 @@ impl State {
         }
         if let Some(t) = self.threads.get_mut(sid) {
             t.applied_mode.clear();
+            t.confirmed_applied = false;
         }
         self.apply_mode(sid, out);
     }
@@ -524,20 +532,32 @@ impl State {
     }
 
     /// Answers a client `session/set_mode` or `session/set_config_option` (`mode`)
-    /// request and publishes the corresponding session updates.
-    pub(super) fn finish_mode_client(&self, sid: &str, mode: &str, client: ModeClient, out: &mut Vec<Out>) {
+    /// request and, when `emit_updates` is true, publishes the corresponding
+    /// session updates.
+    pub(super) fn finish_mode_client(
+        &self,
+        sid: &str,
+        mode: &str,
+        client: ModeClient,
+        emit_updates: bool,
+        out: &mut Vec<Out>,
+    ) {
         match client {
             ModeClient::SetMode(id) => {
                 out.push(Out::Client(ok(&id, json!({}))));
-                out.push(update(sid, json!({"sessionUpdate": "current_mode_update", "currentModeId": mode})));
-                out.push(update(
-                    sid,
-                    json!({"sessionUpdate": "config_option_update", "configOptions": self.config_options(sid)}),
-                ));
+                if emit_updates {
+                    out.push(update(sid, json!({"sessionUpdate": "current_mode_update", "currentModeId": mode})));
+                    out.push(update(
+                        sid,
+                        json!({"sessionUpdate": "config_option_update", "configOptions": self.config_options(sid)}),
+                    ));
+                }
             }
             ModeClient::SetConfigOption(id) => {
                 out.push(Out::Client(ok(&id, json!({"configOptions": self.config_options(sid)}))));
-                out.push(update(sid, json!({"sessionUpdate": "current_mode_update", "currentModeId": mode})));
+                if emit_updates {
+                    out.push(update(sid, json!({"sessionUpdate": "current_mode_update", "currentModeId": mode})));
+                }
             }
         }
     }
@@ -848,6 +868,8 @@ impl State {
         }
         t.applied_mode = mode.clone();
         t.confirmed_mode = mode.clone();
+        t.confirmed_applied = true;
+        t.confirmed_gen = t.mode_gen;
         t.mode = mode;
         t.model = model;
         t.effort = effort;

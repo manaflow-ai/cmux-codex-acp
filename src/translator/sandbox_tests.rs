@@ -279,6 +279,100 @@ fn server_closed_answers_an_inflight_mode_switch() {
     assert!(client_answer(&outs, 2).is_some_and(|a| a.get("error").is_some()), "{outs:?}");
 }
 
+#[test]
+fn a_refused_switch_after_a_failed_read_only_reconcile_keeps_read_only_unapplied() {
+    let translator = translator(CURRENT, "read-only");
+    let start = server_request(
+        translator.from_client(&json!({"jsonrpc": "2.0", "id": 1, "method": "session/new",
+            "params": {"cwd": "/w", "mcpServers": []}})),
+        "thread/start",
+    );
+    let id = profile_of(&start["params"]);
+    let outs = translator.from_server(&json!({"jsonrpc": "2.0", "id": start["id"], "result": {
+        "thread": {"id": "t", "cwd": "/w"}, "approvalPolicy": "on-request",
+        "sandbox": {"type": "readOnly"}, "activePermissionProfile": {"id": ":read-only"}}}));
+    let reconcile = assert_selects_profile(&outs, &id);
+    answer(&translator, &reconcile, false);
+    // A subsequent refused client switch restores read-only without marking it applied.
+    let switch = server_request(set_mode(&translator, "agent-full-access"), "thread/settings/update");
+    let outs = answer(&translator, &switch, false);
+    assert!(client_answer(&outs, 2).is_some_and(|a| a.get("error").is_some()), "{outs:?}");
+    let params = turn(&translator);
+    assert_eq!(params["permissions"], id, "read-only profile override dropped after rollback: {params}");
+}
+
+#[test]
+fn a_newly_discovered_subagent_still_sends_its_mode_override_on_first_turn() {
+    let translator = translator(CURRENT, "agent");
+    let id = profile_of(&new_session(&translator, json!([])));
+    let _switch = assert_selects_profile(&set_mode(&translator, "read-only"), &id);
+    // Child thread appears while parent's switch is still pending.
+    translator.from_server(&json!({"jsonrpc": "2.0", "method": "thread/started",
+        "params": {"thread": {"id": "child", "parentThreadId": "t"}}}));
+    let child_turn = server_request(
+        translator.from_client(&json!({"jsonrpc": "2.0", "id": 30, "method": "session/prompt",
+            "params": {"sessionId": "child", "prompt": [{"type": "text", "text": "go"}]}})),
+        "turn/start",
+    )["params"]
+        .clone();
+    assert_eq!(child_turn["permissions"], id, "subagent omitted read-only override: {child_turn}");
+}
+
+#[test]
+fn a_delayed_older_mode_success_never_overwrites_a_newer_confirmation() {
+    let translator = translator(CURRENT, "agent");
+    let id = profile_of(&new_session(&translator, json!([])));
+    let first = assert_selects_profile(&set_mode(&translator, "read-only"), &id);
+    let second = server_request(
+        translator.from_client(&json!({"jsonrpc": "2.0", "id": 20, "method": "session/set_mode",
+            "params": {"sessionId": "t", "modeId": "ask"}})),
+        "thread/settings/update",
+    );
+    // Newer switch succeeds first.
+    let outs = answer(&translator, &second, true);
+    assert!(client_answer(&outs, 20).is_some_and(|a| a.get("result").is_some()), "{outs:?}");
+    assert_eq!(client_updates(&outs, "current_mode_update")[0]["currentModeId"], "ask");
+    // Older switch answers later: answered ok, but does not overwrite confirmed_mode or emit read-only.
+    let outs = answer(&translator, &first, true);
+    assert!(client_answer(&outs, 2).is_some_and(|a| a.get("result").is_some()), "{outs:?}");
+    assert!(client_updates(&outs, "current_mode_update").is_empty(), "stale update emitted: {outs:?}");
+    // A subsequent refused switch rolls back to `ask`, not the superseded `read-only`.
+    let third = server_request(
+        translator.from_client(&json!({"jsonrpc": "2.0", "id": 21, "method": "session/set_mode",
+            "params": {"sessionId": "t", "modeId": "agent-full-access"}})),
+        "thread/settings/update",
+    );
+    answer(&translator, &third, false);
+    assert_eq!(translator.state.lock().unwrap().threads["t"].mode, "ask");
+}
+
+#[test]
+fn an_older_unsupported_method_reply_reports_consistent_mode_and_options() {
+    let translator = translator(CURRENT, "agent");
+    let id = profile_of(&new_session(&translator, json!([])));
+    let first = assert_selects_profile(
+        &translator.from_client(&json!({"jsonrpc": "2.0", "id": 2, "method": "session/set_config_option",
+            "params": {"sessionId": "t", "configId": "mode", "value": "read-only"}})),
+        &id,
+    );
+    let _second = server_request(
+        translator.from_client(&json!({"jsonrpc": "2.0", "id": 20, "method": "session/set_config_option",
+            "params": {"sessionId": "t", "configId": "mode", "value": "agent-full-access"}})),
+        "thread/settings/update",
+    );
+    let outs = translator.from_server(&json!({"jsonrpc": "2.0", "id": first["id"],
+        "error": {"code": METHOD_NOT_FOUND, "message": "method not found"}}));
+    let reply = client_answer(&outs, 2).expect("reply for first config switch");
+    let opt_mode = reply["result"]["configOptions"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|o| o["id"] == "mode"))
+        .and_then(|o| o["currentValue"].as_str());
+    assert_eq!(opt_mode, Some("read-only"), "{reply}");
+    assert_eq!(client_updates(&outs, "current_mode_update")[0]["currentModeId"], "read-only");
+    // Pending second selection is preserved.
+    assert_eq!(translator.state.lock().unwrap().threads["t"].mode, "agent-full-access");
+}
+
 /// The work a command prompt sent the app-server (`review/start`,
 /// `thread/goal/set`), if any.
 fn work(outs: &[Out]) -> Option<Value> {

@@ -198,7 +198,7 @@ impl State {
             return out.push(Out::Client(err(client.id(), INVALID_PARAMS, format!("unknown session {sid}"))));
         };
         if current == mode && self.mode_settled(sid) {
-            return self.finish_mode_client(sid, mode, client, out);
+            return self.finish_mode_client(sid, mode, client, true, out);
         }
         self.threads.get_mut(sid).expect("checked above").mode = mode.to_owned();
         self.apply_mode_for(sid, Some(client), out);
