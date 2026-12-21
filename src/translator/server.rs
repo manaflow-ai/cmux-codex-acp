@@ -131,6 +131,11 @@ impl State {
             Pending::GoalSend { client, .. } | Pending::GoalSendCheck { client, .. } => {
                 out.push(Out::Client(err(&client, code, message)))
             }
+            Pending::AnswerSteer { thread, turn, entries } => self.answer_steer_failed(&thread, &turn, entries, out),
+            Pending::AnswerStart { thread, entries } => {
+                let busy = goals::busy_refusal(code, &message);
+                self.answer_start_failed(&thread, entries, busy, out);
+            }
             Pending::TurnSteer { client } => {
                 // The turn ended (or moved on) before the steer reached it.
                 let lower = message.to_lowercase();
@@ -276,7 +281,8 @@ impl State {
                     .collect();
                 out.push(Out::Client(ok(&client, json!({"sessions": sessions, "nextCursor": r.get("nextCursor")}))));
             }
-            Pending::TurnStart { client: _, thread, .. } => {
+            Pending::AnswerSteer { .. } => {}
+            Pending::TurnStart { client: _, thread, .. } | Pending::AnswerStart { thread, .. } => {
                 let turn = r.pointer("/turn/id").and_then(Value::as_str).map(str::to_owned);
                 let Some(t) = self.threads.get_mut(&thread) else { return };
                 // The turn may have started and ended before this answer: then
@@ -377,6 +383,11 @@ impl State {
                 {
                     t.turn = Some(turn.to_owned());
                     t.starting = false;
+                    // Answers to async questions that waited for this turn's id.
+                    if !t.queued_answers.is_empty() {
+                        self.steer_queued_answers(sid, out);
+                    }
+                    let Some(t) = self.threads.get_mut(sid) else { return };
                     // A command's turn (`/compact`, `/goal`) gets its id only
                     // here: a cancel that came before it stops it now, and steers
                     // that came before it reach it now.
@@ -593,7 +604,14 @@ impl State {
         }
         let Some(t) = self.threads.get_mut(sid) else { return };
         t.plan = None;
-        let Some(prompt) = t.prompt.take() else { return };
+        let Some(prompt) = t.prompt.take() else {
+            // A turn no ACP prompt started (async answers, a goal's): the
+            // client learns it ended from the thread going idle.
+            return out.push(update(
+                sid,
+                json!({"sessionUpdate": "session_info_update", "_meta": {"codex": {"threadStatus": {"type": "idle"}}}}),
+            ));
+        };
         if !command_turn && s(turn, "status") == Some("completed") {
             let text = self.threads.get(sid).and_then(|t| t.prompt_text.clone());
             self.fallback_title(sid, out);
@@ -656,6 +674,11 @@ impl State {
                     t.plan = Some((id.clone(), text.to_owned()));
                 }
                 let streamed = self.threads.get_mut(sid).is_some_and(|t| t.streamed.remove(&id));
+                // `request_user_input_async`: a question card, not its Markdown fallback.
+                if let Some(questions) = super::async_questions::questions(item) {
+                    let questions = questions.clone();
+                    return self.ask_async(sid, &id, &questions, out);
+                }
                 if let Some(text) = s(item, "text").filter(|t| !t.is_empty() && !streamed) {
                     out.push(update(sid, json!({"sessionUpdate": "agent_message_chunk", "messageId": id, "content": {"type": "text", "text": text}})));
                 }

@@ -98,6 +98,7 @@ impl State {
                         out.push(Out::Server(ok(&a.server_id, cancelled_answer(&a))));
                     }
                 }
+                self.drop_async_asks(&family);
                 // Its prediction forks stop now, not when they finish.
                 for tid in &family {
                     self.clear_suggestion(tid, out);
@@ -408,13 +409,37 @@ impl State {
         {
             return;
         }
-        let t = self.threads.get(&sid).expect("checked above");
         out.extend(notice);
+        // A new turn of the person's: the async questions still open are over.
+        self.expire_async_asks(&sid, out);
+        let params = self.turn_params(&sid, json!(input));
+        let t = self.threads.get(&sid).expect("checked above");
+        let usage = t.usage.clone();
+        let first_title = commands::title_of(&blocks);
+        let t = self.threads.get_mut(&sid).expect("checked above");
+        if t.title == commands::TitleSource::Unset && t.prompt_title.is_none() {
+            t.prompt_title = first_title;
+        }
+        t.prompt_text = commands::raw_text(&blocks);
+        t.command_turn = false;
+        t.plan = None;
+        t.prompt = Some(id.clone());
+        t.starting = true;
+        t.cancel_pending = false;
+        t.usage_at_start = usage;
+        let input = params.get("input").cloned();
+        out.push(self.send(Pending::TurnStart { client: id, thread: sid, input }, "turn/start", params));
+    }
+
+    /// A `turn/start`'s params for `sid`: its input, and the thread's model,
+    /// effort and service tier. Approval and sandbox only when the mode
+    /// changed (it then counts as applied): the app-server keeps them per
+    /// thread, and a sandbox policy sent every turn would drop the user's own
+    /// sandbox settings.
+    pub(super) fn turn_params(&mut self, sid: &str, input: Value) -> Value {
         let mut params = json!({"threadId": sid, "input": input});
-        // Approval and sandbox only when the mode changed: the app-server
-        // keeps them per thread, and a sandbox policy sent every turn would
-        // drop the user's own sandbox settings.
-        let mode_changed = !self.mode_settled(&sid);
+        let mode_changed = !self.mode_settled(sid);
+        let Some(t) = self.threads.get(sid) else { return params };
         if mode_changed && let Some(mode) = config::mode(&t.mode) {
             self.session_mode(mode, "sandboxPolicy", &mut params);
         }
@@ -427,24 +452,10 @@ impl State {
         if let Some(tier) = &t.service_tier {
             params["serviceTier"] = json!(tier);
         }
-        let usage = t.usage.clone();
-        let first_title = commands::title_of(&blocks);
-        let t = self.threads.get_mut(&sid).expect("checked above");
-        if t.title == commands::TitleSource::Unset && t.prompt_title.is_none() {
-            t.prompt_title = first_title;
-        }
-        t.prompt_text = commands::raw_text(&blocks);
-        t.command_turn = false;
-        t.plan = None;
-        if mode_changed {
+        if mode_changed && let Some(t) = self.threads.get_mut(sid) {
             t.applied_mode = t.mode.clone();
         }
-        t.prompt = Some(id.clone());
-        t.starting = true;
-        t.cancel_pending = false;
-        t.usage_at_start = usage;
-        let input = params.get("input").cloned();
-        out.push(self.send(Pending::TurnStart { client: id, thread: sid, input }, "turn/start", params));
+        params
     }
 
     /// Starts the prompts that waited for a turn, oldest first, on every thread that is idle
@@ -521,7 +532,7 @@ impl State {
 
     /// The client answered a permission request.
     fn client_answer(&mut self, id: &Value, msg: &Value, out: &mut Vec<Out>) {
-        if self.plan_answer(id, msg, out) {
+        if self.plan_answer(id, msg, out) || self.async_answer(id, msg, out) {
             return;
         }
         let Some(asked) = self.asked.remove(&key(id)) else { return };
@@ -534,7 +545,21 @@ impl State {
             .as_ref()
             .and_then(|c| asked.decisions.iter().find(|(o, _)| o == c).map(|(_, d)| d.clone()))
             .unwrap_or_else(|| asked.on_cancel.clone());
-        let result = answer(&asked, &decision);
+        let mut result = answer(&asked, &decision);
+        // A question card's own answer: what the person picked or typed
+        // (`_meta.updatedInput.answers`, `{id: {answers: [..]}}`), which the
+        // permission option alone cannot carry.
+        if let Shape::Question { question_id } = &asked.shape
+            && chosen.is_some()
+            && let Some(given) = outcome
+                .and_then(|o| o.pointer("/_meta/updatedInput/answers"))
+                .and_then(|a| a.get(question_id))
+                .and_then(|a| a.get("answers"))
+                .and_then(Value::as_array)
+                .filter(|a| a.iter().any(|v| v.as_str().is_some_and(|v| !v.trim().is_empty())))
+        {
+            result = json!({"answers": {question_id.clone(): {"answers": given}}});
+        }
         out.push(Out::Server(ok(&asked.server_id, result)));
     }
 }
