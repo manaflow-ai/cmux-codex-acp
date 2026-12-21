@@ -18,7 +18,13 @@ impl State {
         let s = |k: &str| item.get(k).and_then(Value::as_str);
         match s("type").unwrap_or("") {
             "userMessage" => {
-                for block in content::acp_blocks(item.get("content").unwrap_or(&Value::Null)) {
+                for mut block in content::acp_blocks(item.get("content").unwrap_or(&Value::Null)) {
+                    // An answer to async questions reads as the questions quoted and their answers.
+                    if let Some(shown) =
+                        block.get("text").and_then(Value::as_str).and_then(super::async_questions::display)
+                    {
+                        block["text"] = json!(shown);
+                    }
                     out.push(update(sid, json!({"sessionUpdate": "user_message_chunk", "content": block})));
                 }
             }

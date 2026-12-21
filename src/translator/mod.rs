@@ -1,6 +1,9 @@
 //! The translator: state of one app-server connection and every session on
 //! it.
 
+mod async_questions;
+#[cfg(test)]
+mod async_questions_tests;
 mod client;
 mod commands;
 #[cfg(test)]
@@ -142,6 +145,17 @@ enum Pending {
     TurnSteer {
         client: Value,
     },
+    /// Answers to async questions steered into `turn` (`async_questions.rs`).
+    AnswerSteer {
+        thread: String,
+        turn: String,
+        entries: Vec<Value>,
+    },
+    /// A turn of its own for answers to async questions: no ACP prompt waits on it.
+    AnswerStart {
+        thread: String,
+        entries: Vec<Value>,
+    },
     /// A request whose answer only needs forwarding as `{}` (or its error).
     Ack {
         client: Value,
@@ -236,6 +250,9 @@ struct Thread {
     /// do, and never stops the chat (2026-12-10: a long-running Codex chat stopped on "a turn is
     /// already running in this session" when a forwarded message reached it mid-turn).
     queued_prompts: std::collections::VecDeque<(Value, Value)>,
+    /// Answers to async questions that wait for the starting turn's id, or for the thread to be
+    /// idle (`async_questions.rs`): envelope entries, sent together.
+    queued_answers: Vec<Value>,
     /// Agent message and reasoning items that streamed deltas.
     streamed: HashSet<String>,
     /// Running tool items -> their `tool_call` fields at start (a file
@@ -318,6 +335,8 @@ struct State {
     queued: Vec<Value>,
     pending: HashMap<String, Pending>,
     asked: HashMap<String, Asked>,
+    /// Async question cards open in the client, by its request id (`async_questions.rs`).
+    async_asks: HashMap<String, async_questions::AsyncAsk>,
     models: Vec<ModelInfo>,
     threads: HashMap<String, Thread>,
     rate_limits: Option<Value>,
@@ -546,6 +565,7 @@ impl Translator {
                 queued: Vec::new(),
                 pending: HashMap::new(),
                 asked: HashMap::new(),
+                async_asks: HashMap::new(),
                 models: Vec::new(),
                 threads: HashMap::new(),
                 rate_limits: None,
@@ -576,6 +596,7 @@ impl Translator {
         let mut st = self.lock();
         let mut out = Vec::new();
         st.client(msg, &mut out);
+        st.start_queued_answers(&mut out);
         st.start_queued_prompts(&mut out);
         out
     }
@@ -585,6 +606,7 @@ impl Translator {
         let mut st = self.lock();
         let mut out = Vec::new();
         st.server(msg, &mut out);
+        st.start_queued_answers(&mut out);
         st.start_queued_prompts(&mut out);
         out
     }
