@@ -97,7 +97,11 @@ pub(super) fn render(entries: &[Value]) -> String {
             let id = if id.len() <= MAX_FIELD_BYTES { id } else { "" };
             let question = cut(s(e, "question").unwrap_or(""), MAX_FIELD_BYTES).replace('\r', " ");
             let answer = json!(s(e, "answer").unwrap_or(""));
-            format!(r#"{{"answer":{answer},"question":{},"questionItemId":{}}}"#, model_field(&question), model_field(id))
+            format!(
+                r#"{{"answer":{answer},"question":{},"questionItemId":{}}}"#,
+                model_field(&question),
+                model_field(id)
+            )
         })
         .collect();
     format!("{REPLY_START}\n[{}]\n{REPLY_END}", rendered.join(","))

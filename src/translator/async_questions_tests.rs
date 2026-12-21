@@ -86,7 +86,8 @@ fn an_async_question_item_becomes_a_question_card_and_the_turn_goes_on() {
         json!([{"id": "q0", "question": "What's your favorite season?", "isOther": true, "isSecret": false,
                 "options": [{"label": "Spring"}, {"label": "Summer"}, {"label": "Autumn"}, {"label": "Winter"}]}])
     );
-    let kinds: Vec<&str> = card["params"]["options"].as_array().unwrap().iter().map(|o| o["kind"].as_str().unwrap()).collect();
+    let kinds: Vec<&str> =
+        card["params"]["options"].as_array().unwrap().iter().map(|o| o["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["allow_once", "reject_once"]);
     // Nothing goes to Codex: its tool call is already answered, and the turn runs on.
     assert!(translator.in_turn("t"));
@@ -122,7 +123,8 @@ fn a_typed_answer_after_the_turn_ended_starts_a_turn_of_its_own() {
         "sessionId": "t", "prompt": [{"type": "text", "text": "next"}]}}));
     assert!(server_requests(&queued, "turn/start").is_empty());
     translator.from_server(&json!({"id": start["id"], "result": {"turn": {"id": "turn-2"}}}));
-    let ended = tell(&translator, "turn/completed", json!({"threadId": "t", "turn": {"id": "turn-2", "status": "completed"}}));
+    let ended =
+        tell(&translator, "turn/completed", json!({"threadId": "t", "turn": {"id": "turn-2", "status": "completed"}}));
     // The turn no prompt started ends with the thread going idle; then the prompt starts.
     assert!(ended.iter().any(|o| matches!(o, Out::Client(m)
         if m.pointer("/params/update/_meta/codex/threadStatus/type") == Some(&json!("idle")))));
@@ -151,7 +153,8 @@ fn a_steer_that_missed_its_turn_goes_as_a_turn_of_its_own() {
     let outs = answer(&translator, &card, "answer", json!({"q0": {"answers": ["Spring"]}}));
     let [steer] = server_requests(&outs, "turn/steer").try_into().expect("one steer");
     tell(&translator, "turn/completed", json!({"threadId": "t", "turn": {"id": "turn-1", "status": "completed"}}));
-    let outs = translator.from_server(&json!({"id": steer["id"], "error": {"code": -32600, "message": "no active turn"}}));
+    let outs =
+        translator.from_server(&json!({"id": steer["id"], "error": {"code": -32600, "message": "no active turn"}}));
     let [start] = server_requests(&outs, "turn/start").try_into().expect("one turn/start");
     assert_eq!(envelope(&start["params"]["input"])[0]["answer"], "Spring");
 }
@@ -192,7 +195,12 @@ fn several_questions_answer_together_in_one_envelope_and_free_text_only_question
     let outs = tell(&translator, "item/completed", json!({"threadId": "t", "item": item}));
     let card = client_request(&outs, "session/request_permission");
     assert_eq!(card["params"]["toolCall"]["rawInput"]["questions"][1]["options"], Value::Null);
-    let outs = answer(&translator, &card, "answer", json!({"q0": {"answers": ["Staging"]}, "q1": {"answers": ["Ship it @ $5"]}}));
+    let outs = answer(
+        &translator,
+        &card,
+        "answer",
+        json!({"q0": {"answers": ["Staging"]}, "q1": {"answers": ["Ship it @ $5"]}}),
+    );
     let [steer] = server_requests(&outs, "turn/steer").try_into().expect("one steer");
     let text = steer["params"]["input"][0]["text"].as_str().unwrap();
     // Model-authored fields keep their sigils inert; the person's answer is as typed.
@@ -213,7 +221,12 @@ fn an_agent_message_without_async_delivery_is_still_text() {
 
 #[test]
 fn a_replayed_answer_reads_as_the_question_quoted_and_its_answer() {
-    let text = async_questions::render(&[async_questions::reply_entry("call_season", 0, "What's your favorite season?", "Summer")]);
+    let text = async_questions::render(&[async_questions::reply_entry(
+        "call_season",
+        0,
+        "What's your favorite season?",
+        "Summer",
+    )]);
     assert_eq!(async_questions::display(&text).as_deref(), Some("> What's your favorite season?\n\nSummer"));
     assert_eq!(async_questions::display("plain words"), None);
 }
@@ -230,6 +243,12 @@ fn a_sync_question_card_answer_carries_the_option_picked_or_the_words_typed() {
     let outs = translator.from_client(&json!({"id": card["id"], "result": {"outcome": {
         "outcome": "selected", "optionId": "option-0",
         "_meta": {"updatedInput": {"answers": {"db": {"answers": ["DuckDB"]}}}}}}}));
-    let reply = outs.iter().find_map(|o| match o { Out::Server(m) if m["id"] == 99 => Some(m.clone()), _ => None }).unwrap();
+    let reply = outs
+        .iter()
+        .find_map(|o| match o {
+            Out::Server(m) if m["id"] == 99 => Some(m.clone()),
+            _ => None,
+        })
+        .unwrap();
     assert_eq!(reply["result"], json!({"answers": {"db": {"answers": ["DuckDB"]}}}));
 }
