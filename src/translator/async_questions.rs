@@ -42,8 +42,14 @@ pub(super) struct AsyncAsk {
     pub(super) thread: String,
     /// The `agentMessage` item that holds the questions.
     pub(super) item: String,
-    /// Each question's title, by its index.
-    pub(super) titles: Vec<String>,
+    questions: Vec<Value>,
+}
+
+/// Keep the card until Codex accepts the reply, so a refusal can be retried.
+#[derive(Debug, Clone)]
+pub(super) struct Reply {
+    ask: AsyncAsk,
+    answers: Vec<Value>,
 }
 
 /// Whether an `agentMessage` item is an async question: its questions, if so.
@@ -130,6 +136,9 @@ pub(super) fn display(text: &str) -> Option<String> {
 impl State {
     /// An async question item arrived: ask the client, and leave the turn alone.
     pub(super) fn ask_async(&mut self, sid: &str, item_id: &str, questions: &[Value], out: &mut Vec<Out>) {
+        if self.async_asks.values().any(|ask| ask.thread == sid && ask.item == item_id) {
+            return;
+        }
         let mut titles = Vec::new();
         let mut card = Vec::new();
         for (index, q) in questions.iter().enumerate() {
@@ -166,7 +175,10 @@ impl State {
             "_meta": {"codexAppServer": {"question": true, "delivery": "async", "itemId": item_id}},
         });
         let cid = self.client_id();
-        self.async_asks.insert(key(&cid), AsyncAsk { thread: sid.to_owned(), item: item_id.to_owned(), titles });
+        self.async_asks.insert(
+            key(&cid),
+            AsyncAsk { thread: sid.to_owned(), item: item_id.to_owned(), questions: questions.to_vec() },
+        );
         let params = json!({
             "sessionId": sid,
             "toolCall": call,
@@ -187,32 +199,29 @@ impl State {
         if !answered {
             return true;
         }
-        let answers = outcome.and_then(|o| o.pointer("/_meta/updatedInput/answers"));
-        let entries: Vec<Value> = ask
-            .titles
+        let answers = client::updated_answers(msg);
+        let entries: Option<Vec<_>> = ask
+            .questions
             .iter()
             .enumerate()
-            .filter_map(|(index, title)| {
-                let given: Vec<&str> = answers?
-                    .pointer(&format!("/{}/answers", card_id(index)))?
-                    .as_array()?
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|a| !a.is_empty())
-                    .collect();
-                (!given.is_empty()).then(|| reply_entry(&ask.item, index, title, &given.join(", ")))
+            .map(|(index, question)| {
+                let given = client::answer_values(answers?, &card_id(index))?;
+                let words: Vec<_> = given.iter().filter_map(Value::as_str).collect();
+                Some(reply_entry(&ask.item, index, s(question, "title")?, &words.join(", ")))
             })
             .collect();
-        if !entries.is_empty() {
-            self.deliver_answers(&ask.thread, entries, out);
+        if let Some(entries) = entries {
+            let thread = ask.thread.clone();
+            self.deliver_answers(&thread, vec![Reply { ask, answers: entries }], out);
+        } else {
+            self.ask_async(&ask.thread, &ask.item, &ask.questions, out);
         }
         true
     }
 
     /// Answers go to Codex: into the running turn, after the one starting, or
     /// as a turn of their own.
-    pub(super) fn deliver_answers(&mut self, sid: &str, entries: Vec<Value>, out: &mut Vec<Out>) {
+    pub(super) fn deliver_answers(&mut self, sid: &str, entries: Vec<Reply>, out: &mut Vec<Out>) {
         let Some(t) = self.threads.get_mut(sid) else { return };
         if let Some(turn) = t.turn.clone() {
             let input = answer_input(&entries);
@@ -227,7 +236,7 @@ impl State {
         self.start_answer_turn(sid, entries, out);
     }
 
-    fn start_answer_turn(&mut self, sid: &str, entries: Vec<Value>, out: &mut Vec<Out>) {
+    fn start_answer_turn(&mut self, sid: &str, entries: Vec<Reply>, out: &mut Vec<Out>) {
         let input = answer_input(&entries);
         let params = self.turn_params(sid, json!(input));
         let Some(t) = self.threads.get_mut(sid) else { return };
@@ -263,7 +272,7 @@ impl State {
     }
 
     /// A steer of answers was refused: the turn ended or moved on.
-    pub(super) fn answer_steer_failed(&mut self, sid: &str, steered: &str, entries: Vec<Value>, out: &mut Vec<Out>) {
+    pub(super) fn answer_steer_failed(&mut self, sid: &str, steered: &str, entries: Vec<Reply>, out: &mut Vec<Out>) {
         let Some(t) = self.threads.get_mut(sid) else { return };
         if t.turn.as_deref() == Some(steered) {
             // Codex still names that turn: the answers wait for it to end.
@@ -273,19 +282,17 @@ impl State {
         self.deliver_answers(sid, entries, out);
     }
 
-    /// A turn of answers was refused: one already runs (it gets them once it
-    /// has an id), or the answers are lost with the error.
-    pub(super) fn answer_start_failed(&mut self, sid: &str, entries: Vec<Value>, busy: bool, out: &mut Vec<Out>) {
+    /// A refused start must not immediately restart itself through start_queued_answers.
+    pub(super) fn answer_start_failed(&mut self, sid: &str, entries: Vec<Reply>, busy: bool, out: &mut Vec<Out>) {
         let Some(t) = self.threads.get_mut(sid) else { return };
         t.starting = false;
         t.applied_mode.clear();
-        if !busy {
-            return;
-        }
-        if t.turn.is_some() {
+        if busy && t.turn.is_some() {
             return self.deliver_answers(sid, entries, out);
         }
-        t.queued_answers.extend(entries);
+        for reply in entries {
+            self.ask_async(sid, &reply.ask.item, &reply.ask.questions, out);
+        }
     }
 
     /// A prompt of the person's starts a new turn: the async questions still
@@ -307,6 +314,7 @@ impl State {
 }
 
 /// The `turn/start` or `turn/steer` input of `entries`: one text item, the envelope.
-fn answer_input(entries: &[Value]) -> Vec<Value> {
-    content::user_input(&[json!({"type": "text", "text": render(entries)})], false)
+fn answer_input(replies: &[Reply]) -> Vec<Value> {
+    let entries: Vec<_> = replies.iter().flat_map(|reply| reply.answers.iter().cloned()).collect();
+    content::user_input(&[json!({"type": "text", "text": render(&entries)})], false)
 }

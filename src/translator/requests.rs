@@ -117,23 +117,25 @@ impl State {
                 self.ask_with(&thread, id, call, options, json!("deny"), Shape::Permissions { asked }, out);
             }
             "item/tool/requestUserInput" if known => {
-                // One question with choices maps onto permission options;
-                // anything richer has no ACP form yet and is declined, so the
-                // turn goes on.
-                let questions = p.get("questions").and_then(Value::as_array).cloned().unwrap_or_default();
-                let single = match questions.as_slice() {
-                    [q] if q.get("options").and_then(Value::as_array).is_some_and(|o| !o.is_empty())
-                        && q.get("isSecret") != Some(&json!(true)) =>
+                let questions = p.get("questions").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+                let mut ids = Vec::new();
+                for q in questions {
+                    let qid = s(q, "id").unwrap_or_default().trim().to_owned();
+                    // Secret input must never enter ACP's transcript.
+                    if q["isSecret"] == true
+                        || qid.is_empty()
+                        || ids.contains(&qid)
+                        || s(q, "question").is_none_or(|text| text.trim().is_empty())
                     {
-                        Some(q.clone())
+                        return out.push(Out::Server(ok(&id, json!({"answers": {}}))));
                     }
-                    _ => None,
-                };
-                let Some(q) = single else {
+                    ids.push(qid);
+                }
+                let Some(q) = questions.first() else {
                     return out.push(Out::Server(ok(&id, json!({"answers": {}}))));
                 };
-                let qid = s(&q, "id").unwrap_or("q").to_owned();
-                let options: Vec<(Value, Value)> = q
+                // Keep the option-only ACP client fallback for a single choice question.
+                let mut options: Vec<(Value, Value)> = q
                     .get("options")
                     .and_then(Value::as_array)
                     .into_iter()
@@ -144,14 +146,17 @@ impl State {
                         Some((json!({"optionId": format!("option-{i}"), "name": label, "kind": "allow_once", "_meta": {"description": o.get("description")}}), json!(label)))
                     })
                     .collect();
+                if questions.len() > 1 || options.is_empty() {
+                    options = vec![(json!({"optionId":"answer","name":"Answer","kind":"allow_once"}), Value::Null)];
+                }
                 let call = json!({
                     "toolCallId": item,
                     "kind": "other",
-                    "title": format!("Question: {}", s(&q, "question").unwrap_or("")),
+                    "title": format!("Question: {}", s(q, "question").unwrap_or("")),
                     "rawInput": {"questions": questions},
                     "_meta": {"codexAppServer": {"question": true, "header": q.get("header")}},
                 });
-                self.ask_with(&thread, id, call, options, json!(""), Shape::Question { question_id: qid }, out);
+                self.ask_with(&thread, id, call, options, json!(""), Shape::Question { ids }, out);
             }
             // Codex asks before an MCP tool call (approval policies that ask) as a form
             // elicitation marked `codex_approval_kind: mcp_tool_call`; accept runs the tool,

@@ -6,10 +6,25 @@ use crate::{content, items};
 
 impl State {
     pub(super) fn replay(&mut self, sid: &str, turns: Option<&Value>, out: &mut Vec<Out>) {
-        let items_of = |t: &Value| t.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
-        for turn in turns.and_then(Value::as_array).into_iter().flatten() {
-            for item in items_of(turn) {
-                self.replay_item(sid, &item, out);
+        let turns = turns.and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+        for (index, turn) in turns.iter().enumerate() {
+            let items = turn["items"].as_array().map_or(&[][..], Vec::as_slice);
+            // Only the latest turn can still be answered. Never revive a question
+            // before a subsequent user message or a stopped turn.
+            let current =
+                index + 1 == turns.len() && matches!(turn["status"].as_str(), Some("completed" | "inProgress"));
+            let last_user = items.iter().rposition(|item| item["type"] == "userMessage");
+            for (i, item) in items.iter().enumerate() {
+                if current
+                    && last_user.is_none_or(|last| i > last)
+                    && item["type"] == "agentMessage"
+                    && let Some(id) = item["id"].as_str()
+                    && let Some(questions) = async_questions::questions(item)
+                {
+                    self.ask_async(sid, id, questions, out);
+                } else {
+                    self.replay_item(sid, item, out);
+                }
             }
         }
     }
