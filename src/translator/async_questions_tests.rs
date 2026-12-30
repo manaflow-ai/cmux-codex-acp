@@ -357,3 +357,35 @@ fn load_only_restores_current_questions_once() {
         assert!(tr.lock().async_asks.is_empty());
     }
 }
+
+#[test]
+fn replay_preserves_other_cards_and_withdraws_obsolete_requests() {
+    let tr = setup();
+    let first = ask(&tr);
+    let mut other = async_item();
+    other["id"] = json!("second");
+    let reply = async_questions::render(&[async_questions::reply_entry("call_season", 0, "Which?", "Summer")]);
+    let history = json!([{"status":"completed","items":[async_item(),other,{"type":"userMessage","content":[{"type":"text","text":reply}]}]}]);
+    let mut out = vec![];
+    tr.lock().replay("t", Some(&history), &mut out);
+    assert_eq!(client_request(&out, "$/cancel_request")["params"]["requestId"], first["id"]);
+    let second = client_request(&out, "session/request_permission");
+    assert_eq!(second["params"]["toolCall"]["toolCallId"], "second");
+    assert!(
+        server_requests(&answer(&tr, &first, "answer", json!({"q0":{"answers":["Spring"]}})), "turn/start").is_empty()
+    );
+    tr.lock().replay("t", Some(&json!([{"status":"interrupted","items":[async_item()]}])), &mut out);
+    assert!(tr.lock().async_asks.is_empty());
+}
+
+#[test]
+fn an_unsupported_or_skipped_card_is_not_requested_in_a_loop() {
+    for option in ["answer", "skip"] {
+        let tr = setup();
+        let card = ask(&tr);
+        assert!(answer(&tr, &card, option, Value::Null).is_empty());
+        let mut out = vec![];
+        tr.lock().replay("t", Some(&json!([{"status":"completed","items":[async_item()]}])), &mut out);
+        assert!(tr.lock().async_asks.is_empty());
+    }
+}
