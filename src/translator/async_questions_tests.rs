@@ -55,11 +55,12 @@ fn server_requests(outs: &[Out], method: &str) -> Vec<Value> {
 }
 
 fn answer(translator: &Translator, card: &Value, option: &str, answers: Value) -> Vec<Out> {
-    let mut outcome = json!({"outcome": "selected", "optionId": option});
+    // acpmux moves the decision metadata next to outcome on the ACP wire.
+    let mut result = json!({"outcome": {"outcome": "selected", "optionId": option}});
     if !answers.is_null() {
-        outcome["_meta"] = json!({"updatedInput": {"questions": card["params"]["toolCall"]["rawInput"]["questions"], "answers": answers}});
+        result["_meta"] = json!({"updatedInput": {"questions": card["params"]["toolCall"]["rawInput"]["questions"], "answers": answers}});
     }
-    translator.from_client(&json!({"jsonrpc": "2.0", "id": card["id"], "result": {"outcome": outcome}}))
+    translator.from_client(&json!({"jsonrpc": "2.0", "id": card["id"], "result": result}))
 }
 
 fn envelope(input: &Value) -> Value {
@@ -251,4 +252,108 @@ fn a_sync_question_card_answer_carries_the_option_picked_or_the_words_typed() {
         })
         .unwrap();
     assert_eq!(reply["result"], json!({"answers": {"db": {"answers": ["DuckDB"]}}}));
+}
+
+fn sync_request(tr: &Translator, questions: Value) -> Vec<Out> {
+    tr.from_server(&json!({"id": 99, "method": "item/tool/requestUserInput", "params": {
+        "threadId": "t", "turnId": "turn-1", "itemId": "q", "questions": questions
+    }}))
+}
+
+fn sync_result(outs: &[Out]) -> &Value {
+    let [Out::Server(reply)] = outs else { panic!("expected one Codex reply: {outs:?}") };
+    assert_eq!(reply["id"], 99);
+    &reply["result"]["answers"]
+}
+
+#[test]
+fn acpmux_sync_answers_override_the_permission_label() {
+    for text in ["Summer", "a rainy day"] {
+        let tr = setup();
+        let req = sync_request(
+            &tr,
+            json!([{"id":"season","question":"Which?","isOther":true,
+            "options":[{"label":"Spring"},{"label":"Summer"}]}]),
+        );
+        let card = client_request(&req, "session/request_permission");
+        let given = json!({"season":{"answers":[text]}});
+        assert_eq!(sync_result(&answer(&tr, &card, "option-0", given.clone())), &given);
+    }
+}
+
+#[test]
+fn acpmux_sync_multiple_items_and_free_text_keep_their_ids() {
+    let tr = setup();
+    let req = sync_request(
+        &tr,
+        json!([
+            {"id":"db","question":"Which?","options":[{"label":"PG"},{"label":"SQLite"}]},
+            {"id":"why","question":"Why?","options":null}
+        ]),
+    );
+    let card = client_request(&req, "session/request_permission");
+    let given = json!({"db":{"answers":["SQLite"]},"why":{"answers":["offline"]}});
+    let option = card["params"]["options"][0]["optionId"].as_str().unwrap();
+    assert_eq!(sync_result(&answer(&tr, &card, option, given.clone())), &given);
+}
+
+#[test]
+fn malformed_or_declined_answers_never_pick_a_default() {
+    for (option, given) in [("option-0", json!({"q":{"answers":[]}})), ("unknown", json!({"q":{"answers":["x"]}}))] {
+        let tr = setup();
+        let req = sync_request(&tr, json!([{"id":"q","question":"Which?","options":[{"label":"First"}]}]));
+        let card = client_request(&req, "session/request_permission");
+        assert_eq!(sync_result(&answer(&tr, &card, option, given)), &json!({}));
+    }
+    let tr = setup();
+    let secret = sync_request(&tr, json!([{"id":"key","question":"Secret","isSecret":true}]));
+    assert_eq!(sync_result(&secret), &json!({}));
+}
+
+#[test]
+fn an_option_only_client_still_picks_a_label() {
+    let tr = setup();
+    let req = sync_request(&tr, json!([{"id":"q","question":"Which?","options":[{"label":"A"},{"label":"B"}]}]));
+    let card = client_request(&req, "session/request_permission");
+    assert_eq!(sync_result(&answer(&tr, &card, "option-1", Value::Null)), &json!({"q":{"answers":["B"]}}));
+}
+
+#[test]
+fn failed_answer_start_reopens_the_original_card_for_retry() {
+    for message in ["request refused", "thread already has an active turn"] {
+        let tr = setup();
+        let card = ask(&tr);
+        let start = server_requests(&answer(&tr, &card, "answer", json!({"q0":{"answers":["Summer"]}})), "turn/start");
+        let failed = tr.from_server(&json!({"id":start[0]["id"],"error":{"code":-32600,"message":message}}));
+        assert!(server_requests(&failed, "turn/start").is_empty());
+        let retry = client_request(&failed, "session/request_permission");
+        assert_ne!(retry["id"], card["id"]);
+        assert_eq!(retry["params"]["toolCall"]["rawInput"], card["params"]["toolCall"]["rawInput"]);
+        let resent = answer(&tr, &retry, "answer", json!({"q0":{"answers":["Winter"]}}));
+        let [start] = server_requests(&resent, "turn/start").try_into().unwrap();
+        assert_eq!(envelope(&start["params"]["input"])[0]["answer"], "Winter");
+    }
+}
+
+#[test]
+fn load_only_restores_current_questions_once() {
+    let tr = setup();
+    let mut old = async_item();
+    old["id"] = json!("old");
+    let history = json!([{"status":"completed","items":[old]}, {"status":"completed","items":[async_item()]}]);
+    let mut out = vec![];
+    tr.lock().replay("t", Some(&history), &mut out);
+    tr.lock().replay("t", Some(&history), &mut out);
+    let cards = out.iter().filter(|o| matches!(o, Out::Client(m) if m["method"]=="session/request_permission")).count();
+    assert_eq!(cards, 1);
+    assert_eq!(client_request(&out, "session/request_permission")["params"]["toolCall"]["toolCallId"], "call_season");
+    for finished in [
+        json!([{"status":"interrupted","items":[async_item()]}]),
+        json!([{"status":"completed","items":[async_item(), {"type":"userMessage","content":[{"type":"text","text":"moved on"}]}]}]),
+    ] {
+        let tr = setup();
+        let mut out = vec![];
+        tr.lock().replay("t", Some(&finished), &mut out);
+        assert!(tr.lock().async_asks.is_empty());
+    }
 }
