@@ -389,3 +389,17 @@ fn an_unsupported_or_skipped_card_is_not_requested_in_a_loop() {
         assert!(tr.lock().async_asks.is_empty());
     }
 }
+
+#[test]
+fn an_answer_in_its_own_turn_does_not_expire_an_unrelated_card() {
+    let tr = setup();
+    let mut other = async_item();
+    other["id"] = json!("second");
+    let reply = async_questions::render(&[async_questions::reply_entry("call_season", 0, "Which?", "Summer")]);
+    let history = json!([{"status":"completed","items":[async_item(),other]},
+        {"status":"completed","items":[{"type":"userMessage","content":[{"type":"text","text":reply}]}]}]);
+    let mut out = vec![];
+    tr.lock().replay("t", Some(&history), &mut out);
+    assert_eq!(client_request(&out, "session/request_permission")["params"]["toolCall"]["toolCallId"], "second");
+    assert_eq!(tr.lock().async_asks.len(), 1);
+}
