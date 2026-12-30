@@ -116,12 +116,7 @@ pub(super) fn render(entries: &[Value]) -> String {
 /// An answer envelope as the person reads it: each question quoted, then its
 /// answer. None for any other text.
 pub(super) fn display(text: &str) -> Option<String> {
-    let body = text.trim().strip_prefix(REPLY_START)?.strip_suffix(REPLY_END)?;
-    let entries = match serde_json::from_str::<Value>(body).ok()? {
-        Value::Array(list) => list,
-        one @ Value::Object(_) => vec![one],
-        _ => return None,
-    };
+    let entries = reply_entries(text)?;
     let shown: Vec<String> = entries
         .iter()
         .filter_map(|e| {
@@ -131,6 +126,31 @@ pub(super) fn display(text: &str) -> Option<String> {
         })
         .collect();
     (!shown.is_empty()).then(|| shown.join("\n\n"))
+}
+
+fn reply_entries(text: &str) -> Option<Vec<Value>> {
+    let body = text.trim().strip_prefix(REPLY_START)?.strip_suffix(REPLY_END)?;
+    let entries = match serde_json::from_str::<Value>(body).ok()? {
+        Value::Array(list) => list,
+        one @ Value::Object(_) => vec![one],
+        _ => return None,
+    };
+    Some(entries)
+}
+
+/// A steered answer resolves just the items it names.
+pub(super) fn answered_items(text: &str) -> Option<Vec<String>> {
+    let entries = reply_entries(text)?;
+    if entries.is_empty() {
+        return None;
+    }
+    entries
+        .iter()
+        .map(|entry| {
+            let (tool, item, _): (String, String, usize) = serde_json::from_str(s(entry, "questionItemId")?).ok()?;
+            (tool == TOOL).then_some(item)
+        })
+        .collect()
 }
 
 impl State {
@@ -196,16 +216,18 @@ impl State {
         let outcome = msg.pointer("/result/outcome");
         let answered = outcome.and_then(|o| s(o, "outcome")) == Some("selected")
             && outcome.and_then(|o| s(o, "optionId")) == Some(ANSWER);
-        if !answered {
+        let Some(answers) = client::updated_answers(msg).filter(|_| answered) else {
+            if let Some(t) = self.threads.get_mut(&ask.thread) {
+                t.dismissed_asks.insert(ask.item);
+            }
             return true;
-        }
-        let answers = client::updated_answers(msg);
+        };
         let entries: Option<Vec<_>> = ask
             .questions
             .iter()
             .enumerate()
             .map(|(index, question)| {
-                let given = client::answer_values(answers?, &card_id(index))?;
+                let given = client::answer_values(answers, &card_id(index))?;
                 let words: Vec<_> = given.iter().filter_map(Value::as_str).collect();
                 Some(reply_entry(&ask.item, index, s(question, "title")?, &words.join(", ")))
             })
@@ -298,8 +320,16 @@ impl State {
     /// A prompt of the person's starts a new turn: the async questions still
     /// open in `sid` are over, as in Codex's own client.
     pub(super) fn expire_async_asks(&mut self, sid: &str, out: &mut Vec<Out>) {
-        let gone: Vec<String> =
-            self.async_asks.iter().filter(|(_, a)| a.thread == sid).map(|(k, _)| k.clone()).collect();
+        self.reconcile_async_asks(sid, &HashSet::new(), out);
+    }
+
+    pub(super) fn reconcile_async_asks(&mut self, sid: &str, open: &HashSet<&str>, out: &mut Vec<Out>) {
+        let gone: Vec<String> = self
+            .async_asks
+            .iter()
+            .filter(|(_, a)| a.thread == sid && !open.contains(a.item.as_str()))
+            .map(|(k, _)| k.clone())
+            .collect();
         for k in gone {
             self.async_asks.remove(&k);
             let id: Value = serde_json::from_str(&k).unwrap_or(Value::String(k));

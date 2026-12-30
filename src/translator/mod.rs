@@ -253,6 +253,8 @@ struct Thread {
     /// Answers to async questions that wait for the starting turn's id, or for the thread to be
     /// idle (`async_questions.rs`): envelope entries, sent together.
     queued_answers: Vec<async_questions::Reply>,
+    // A skip has no corresponding Codex message to see on reload.
+    dismissed_asks: HashSet<String>,
     /// Agent message and reasoning items that streamed deltas.
     streamed: HashSet<String>,
     /// Running tool items -> their `tool_call` fields at start (a file
