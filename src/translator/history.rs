@@ -7,39 +7,41 @@ use crate::{content, items};
 impl State {
     pub(super) fn replay(&mut self, sid: &str, turns: Option<&Value>, out: &mut Vec<Out>) {
         let turns = turns.and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-        // Reconcile the live requests with the latest turn before replaying it.
-        // Answer envelopes can be interleaved with more than one open card.
+        // A reply can be steered into the same turn or start its own. Follow
+        // those turns back to the last ordinary prompt, resolving ids individually.
         let mut open = HashSet::new();
-        if let Some(turn) = turns.last()
-            && matches!(turn["status"].as_str(), Some("completed" | "inProgress"))
-        {
-            for item in turn["items"].as_array().into_iter().flatten() {
+        let mut answered = HashSet::new();
+        'history: for turn in turns.iter().rev() {
+            if !matches!(turn["status"].as_str(), Some("completed" | "inProgress")) {
+                break;
+            }
+            let mut reply_turn = false;
+            for item in turn["items"].as_array().into_iter().flatten().rev() {
                 if item["type"] == "userMessage" {
                     let replies = item["content"].as_array().and_then(|parts| match parts.as_slice() {
                         [one] => async_questions::answered_items(one["text"].as_str()?),
                         _ => None,
                     });
-                    if let Some(ids) = replies {
-                        for id in ids {
-                            open.remove(id.as_str());
-                        }
-                    } else {
-                        open.clear();
-                    }
+                    let Some(ids) = replies else { break 'history };
+                    answered.extend(ids);
+                    reply_turn = true;
                 } else if item["type"] == "agentMessage"
                     && let Some(id) = item["id"].as_str()
+                    && !answered.contains(id)
                     && async_questions::questions(item).is_some()
                     && !self.threads.get(sid).is_some_and(|t| t.dismissed_asks.contains(id))
                 {
                     open.insert(id);
                 }
             }
+            if !reply_turn {
+                break;
+            }
         }
         self.reconcile_async_asks(sid, &open, out);
-        for (index, turn) in turns.iter().enumerate() {
+        for turn in turns {
             for item in turn["items"].as_array().into_iter().flatten() {
-                if index + 1 == turns.len()
-                    && let Some(id) = item["id"].as_str()
+                if let Some(id) = item["id"].as_str()
                     && open.contains(id)
                     && let Some(questions) = async_questions::questions(item)
                 {
