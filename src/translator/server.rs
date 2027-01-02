@@ -284,6 +284,9 @@ impl State {
             Pending::AnswerSteer { .. } => {}
             Pending::TurnStart { client: _, thread, .. } | Pending::AnswerStart { thread, .. } => {
                 let turn = r.pointer("/turn/id").and_then(Value::as_str).map(str::to_owned);
+                if turn.is_some() {
+                    self.expire_on_prompt_start(&thread, out);
+                }
                 let Some(t) = self.threads.get_mut(&thread) else { return };
                 // The turn may have started and ended before this answer: then
                 // `turn/completed` already answered the prompt and cleared
@@ -378,9 +381,9 @@ impl State {
                     out.push(self.send(Pending::Ignore, "turn/interrupt", params));
                     return;
                 }
-                if let (Some(t), Some(turn)) =
-                    (self.threads.get_mut(sid), p.pointer("/turn/id").and_then(Value::as_str))
-                {
+                if let Some(turn) = p.pointer("/turn/id").and_then(Value::as_str) {
+                    self.expire_on_prompt_start(sid, out);
+                    let Some(t) = self.threads.get_mut(sid) else { return };
                     t.turn = Some(turn.to_owned());
                     t.starting = false;
                     // Answers to async questions that waited for this turn's id.

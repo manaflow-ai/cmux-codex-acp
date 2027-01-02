@@ -149,12 +149,12 @@ enum Pending {
     AnswerSteer {
         thread: String,
         turn: String,
-        entries: Vec<Value>,
+        entries: Vec<async_questions::Reply>,
     },
     /// A turn of its own for answers to async questions: no ACP prompt waits on it.
     AnswerStart {
         thread: String,
-        entries: Vec<Value>,
+        entries: Vec<async_questions::Reply>,
     },
     /// A request whose answer only needs forwarding as `{}` (or its error).
     Ack {
@@ -210,9 +210,9 @@ enum Shape {
     Permissions {
         asked: Value,
     },
-    /// `item/tool/requestUserInput` with one question: the answer label.
+    /// `item/tool/requestUserInput` answers keyed by the original question ids.
     Question {
-        question_id: String,
+        ids: Vec<String>,
     },
     /// The decision is the whole answer (an MCP tool approval elicitation).
     Whole,
@@ -252,7 +252,9 @@ struct Thread {
     queued_prompts: std::collections::VecDeque<(Value, Value)>,
     /// Answers to async questions that wait for the starting turn's id, or for the thread to be
     /// idle (`async_questions.rs`): envelope entries, sent together.
-    queued_answers: Vec<Value>,
+    queued_answers: Vec<async_questions::Reply>,
+    // A skip has no corresponding Codex message to see on reload.
+    dismissed_asks: HashSet<String>,
     /// Agent message and reasoning items that streamed deltas.
     streamed: HashSet<String>,
     /// Running tool items -> their `tool_call` fields at start (a file

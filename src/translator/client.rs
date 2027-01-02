@@ -410,8 +410,6 @@ impl State {
             return;
         }
         out.extend(notice);
-        // A new turn of the person's: the async questions still open are over.
-        self.expire_async_asks(&sid, out);
         let params = self.turn_params(&sid, json!(input));
         let t = self.threads.get(&sid).expect("checked above");
         let usage = t.usage.clone();
@@ -545,23 +543,31 @@ impl State {
             .as_ref()
             .and_then(|c| asked.decisions.iter().find(|(o, _)| o == c).map(|(_, d)| d.clone()))
             .unwrap_or_else(|| asked.on_cancel.clone());
-        let mut result = answer(&asked, &decision);
-        // A question card's own answer: what the person picked or typed
-        // (`_meta.updatedInput.answers`, `{id: {answers: [..]}}`), which the
-        // permission option alone cannot carry.
-        if let Shape::Question { question_id } = &asked.shape
-            && chosen.is_some()
-            && let Some(given) = outcome
-                .and_then(|o| o.pointer("/_meta/updatedInput/answers"))
-                .and_then(|a| a.get(question_id))
-                .and_then(|a| a.get("answers"))
-                .and_then(Value::as_array)
-                .filter(|a| a.iter().any(|v| v.as_str().is_some_and(|v| !v.trim().is_empty())))
-        {
-            result = json!({"answers": {question_id.clone(): {"answers": given}}});
-        }
+        let result = match (&asked.shape, updated_answers(msg)) {
+            (Shape::Question { ids }, Some(given)) => {
+                let valid = chosen.is_some_and(|id| asked.decisions.iter().any(|(opt, _)| *opt == id))
+                    && given.as_object().is_some_and(|a| a.len() == ids.len())
+                    && ids.iter().all(|id| answer_values(given, id).is_some());
+                if valid { json!({"answers":given}) } else { json!({"answers":{}}) }
+            }
+            _ => answer(&asked, &decision),
+        };
         out.push(Out::Server(ok(&asked.server_id, result)));
     }
+}
+
+/// ACP puts metadata beside the outcome. Older clients also nest it inside.
+pub(super) fn updated_answers(msg: &Value) -> Option<&Value> {
+    msg.pointer("/result/_meta/updatedInput")
+        .or_else(|| msg.pointer("/result/outcome/_meta/updatedInput"))
+        .map(|input| &input["answers"])
+}
+
+pub(super) fn answer_values<'a>(given: &'a Value, id: &str) -> Option<&'a [Value]> {
+    let item = given.get(id)?.as_object()?;
+    let values = item.get("answers")?.as_array()?;
+    (item.len() == 1 && !values.is_empty() && values.iter().all(|v| v.as_str().is_some_and(|t| !t.trim().is_empty())))
+        .then_some(values)
 }
 
 /// The app-server answer for a permission decision.
@@ -574,13 +580,10 @@ pub(super) fn answer(asked: &Asked, decision: &Value) -> Value {
             Some("turn") => json!({"permissions": profile, "scope": "turn"}),
             _ => json!({"permissions": {}, "scope": "turn"}),
         },
-        Shape::Question { question_id } => {
-            let answers = match decision.as_str() {
-                Some(label) if !label.is_empty() => json!([label]),
-                _ => json!([]),
-            };
-            json!({"answers": {question_id.clone(): {"answers": answers}}})
-        }
+        Shape::Question { ids } => match (ids.as_slice(), decision.as_str()) {
+            ([id], Some(label)) if !label.is_empty() => json!({"answers": {id.clone(): {"answers": [label]}}}),
+            _ => json!({"answers": {}}),
+        },
     }
 }
 
