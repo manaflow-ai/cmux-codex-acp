@@ -410,8 +410,6 @@ impl State {
             return;
         }
         out.extend(notice);
-        // A new turn of the person's: the async questions still open are over.
-        self.expire_async_asks(&sid, out);
         let params = self.turn_params(&sid, json!(input));
         let t = self.threads.get(&sid).expect("checked above");
         let usage = t.usage.clone();

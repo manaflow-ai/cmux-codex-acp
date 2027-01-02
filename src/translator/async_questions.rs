@@ -57,9 +57,15 @@ pub(super) fn questions(item: &Value) -> Option<&Vec<Value>> {
     if s(item, "delivery") != Some("async") {
         return None;
     }
-    item.get("questions")
-        .and_then(Value::as_array)
-        .filter(|q| q.iter().any(|q| s(q, "title").is_some_and(|t| !t.trim().is_empty())))
+    item.get("questions").and_then(Value::as_array).filter(|q| titled_questions(q).next().is_some())
+}
+
+// cmux omits blank prompts. Keep the original indices for Codex's question ids.
+fn titled_questions(questions: &[Value]) -> impl Iterator<Item = (usize, &Value, &str)> {
+    questions.iter().enumerate().filter_map(|(index, question)| {
+        let title = s(question, "title").filter(|title| !title.trim().is_empty())?;
+        Some((index, question, title))
+    })
 }
 
 /// The card's id of the question at `index`.
@@ -161,8 +167,7 @@ impl State {
         }
         let mut titles = Vec::new();
         let mut card = Vec::new();
-        for (index, q) in questions.iter().enumerate() {
-            let title = s(q, "title").unwrap_or("").to_owned();
+        for (index, q, title) in titled_questions(questions) {
             let options: Vec<Value> = q
                 .get("options")
                 .and_then(Value::as_array)
@@ -222,14 +227,11 @@ impl State {
             }
             return true;
         };
-        let entries: Option<Vec<_>> = ask
-            .questions
-            .iter()
-            .enumerate()
-            .map(|(index, question)| {
+        let entries: Option<Vec<_>> = titled_questions(&ask.questions)
+            .map(|(index, _, title)| {
                 let given = client::answer_values(answers, &card_id(index))?;
                 let words: Vec<_> = given.iter().filter_map(Value::as_str).collect();
-                Some(reply_entry(&ask.item, index, s(question, "title")?, &words.join(", ")))
+                Some(reply_entry(&ask.item, index, title, &words.join(", ")))
             })
             .collect();
         if let Some(entries) = entries {
@@ -317,10 +319,12 @@ impl State {
         }
     }
 
-    /// A prompt of the person's starts a new turn: the async questions still
-    /// open in `sid` are over, as in Codex's own client.
-    pub(super) fn expire_async_asks(&mut self, sid: &str, out: &mut Vec<Out>) {
-        self.reconcile_async_asks(sid, &HashSet::new(), out);
+    /// The start response and notification can arrive in either order. Only the first
+    /// confirms a normal prompt. A refused prompt or a turn of answers leaves cards open.
+    pub(super) fn expire_on_prompt_start(&mut self, sid: &str, out: &mut Vec<Out>) {
+        if self.threads.get(sid).is_some_and(|t| t.starting && t.prompt.is_some() && !t.command_turn) {
+            self.reconcile_async_asks(sid, &HashSet::new(), out);
+        }
     }
 
     pub(super) fn reconcile_async_asks(&mut self, sid: &str, open: &HashSet<&str>, out: &mut Vec<Out>) {

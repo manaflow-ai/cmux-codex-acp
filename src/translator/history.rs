@@ -15,16 +15,22 @@ impl State {
             if !matches!(turn["status"].as_str(), Some("completed" | "inProgress")) {
                 break;
             }
+            let Some(items) = turn["items"].as_array() else { break };
+            // A later user message steers this turn and does not start a new one.
+            let first_user = items.iter().position(|item| item["type"] == "userMessage");
             let mut reply_turn = false;
-            for item in turn["items"].as_array().into_iter().flatten().rev() {
+            for (index, item) in items.iter().enumerate().rev() {
                 if item["type"] == "userMessage" {
                     let replies = item["content"].as_array().and_then(|parts| match parts.as_slice() {
                         [one] => async_questions::answered_items(one["text"].as_str()?),
                         _ => None,
                     });
-                    let Some(ids) = replies else { break 'history };
-                    answered.extend(ids);
-                    reply_turn = true;
+                    if let Some(ids) = replies {
+                        answered.extend(ids);
+                        reply_turn = true;
+                    } else if Some(index) == first_user {
+                        break 'history;
+                    }
                 } else if item["type"] == "agentMessage"
                     && let Some(id) = item["id"].as_str()
                     && !answered.contains(id)
