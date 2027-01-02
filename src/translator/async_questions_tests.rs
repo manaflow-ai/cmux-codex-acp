@@ -180,7 +180,9 @@ fn a_new_prompt_of_the_persons_expires_the_open_questions() {
     tell(&translator, "turn/completed", json!({"threadId": "t", "turn": {"id": "turn-1", "status": "completed"}}));
     let outs = translator.from_client(&json!({"id": 8, "method": "session/prompt", "params": {
         "sessionId": "t", "prompt": [{"type": "text", "text": "never mind, do the other thing"}]}}));
-    let cancel = client_request(&outs, "$/cancel_request");
+    let [start] = server_requests(&outs, "turn/start").try_into().unwrap();
+    let accepted = translator.from_server(&json!({"id":start["id"], "result":{"turn":{"id":"turn-2"}}}));
+    let cancel = client_request(&accepted, "$/cancel_request");
     assert_eq!(cancel["params"]["requestId"], card["id"]);
     // A late answer to the withdrawn card goes nowhere.
     let late = answer(&translator, &card, "answer", json!({"q0": {"answers": ["Summer"]}}));
@@ -402,4 +404,64 @@ fn an_answer_in_its_own_turn_does_not_expire_an_unrelated_card() {
     tr.lock().replay("t", Some(&history), &mut out);
     assert_eq!(client_request(&out, "session/request_permission")["params"]["toolCall"]["toolCallId"], "second");
     assert_eq!(tr.lock().async_asks.len(), 1);
+}
+
+#[test]
+fn refusing_a_new_prompt_preserves_the_previous_card() {
+    let tr = setup();
+    let card = ask(&tr);
+    let sent = tr.from_client(&json!({"id":8, "method":"session/prompt", "params":{
+        "sessionId":"t", "prompt":[{"type":"text","text":"Check the logs"}]}}));
+    let [start] = server_requests(&sent, "turn/start").try_into().unwrap();
+    tr.from_server(&json!({"id":start["id"], "error":{"code":-32602,"message":"Rejected"}}));
+    let replied = answer(&tr, &card, "answer", json!({"q0":{"answers":["Summer"]}}));
+    let [retry] = server_requests(&replied, "turn/start").try_into().expect("the original card still accepts answers");
+    assert_eq!(envelope(&retry["params"]["input"])[0]["answer"], "Summer");
+}
+
+#[test]
+fn a_steer_in_the_same_turn_does_not_expire_a_card_on_reload() {
+    let tr = setup();
+    let prompt = |text: &str| json!({"type":"userMessage","content":[{"type":"text","text":text}]});
+    let history =
+        json!([{"status":"inProgress","items":[prompt("Plan it"),async_item(),prompt("Check the logs too")]}]);
+    let mut out = vec![];
+    tr.lock().replay("t", Some(&history), &mut out);
+    let card = client_request(&out, "session/request_permission");
+    assert_eq!(card["params"]["toolCall"]["toolCallId"], "call_season");
+    let moved = json!([history[0], {"status":"completed","items":[prompt("A new turn")]}]);
+    out.clear();
+    tr.lock().replay("t", Some(&moved), &mut out);
+    assert_eq!(client_request(&out, "$/cancel_request")["params"]["requestId"], card["id"]);
+}
+
+#[test]
+fn a_blank_question_cannot_block_answers_to_visible_items() {
+    let tr = setup();
+    let mut item = async_item();
+    item["questions"] = json!([{"title":" "},{"title":"Which season?"}]);
+    let out = tell(&tr, "item/completed", json!({"threadId":"t","item":item}));
+    let card = client_request(&out, "session/request_permission");
+    let sent = answer(&tr, &card, "answer", json!({"q1":{"answers":["Summer"]}}));
+    let [start] = server_requests(&sent, "turn/start").try_into().expect("only visible questions require answers");
+    let entries = envelope(&start["params"]["input"]);
+    assert_eq!(entries.as_array().unwrap().len(), 1);
+    assert_eq!(entries[0]["questionItemId"], async_questions::question_item_id("call_season", 1));
+    assert_eq!(entries[0]["answer"], "Summer");
+}
+
+#[test]
+fn starting_notification_expires_old_cards_only_once() {
+    let tr = setup();
+    let old = ask(&tr);
+    let sent = tr.from_client(&json!({"id":8, "method":"session/prompt", "params":{
+        "sessionId":"t", "prompt":[{"type":"text","text":"Continue"}]}}));
+    let [start] = server_requests(&sent, "turn/start").try_into().unwrap();
+    let out = tell(&tr, "turn/started", json!({"threadId":"t","turn":{"id":"turn-2"}}));
+    assert_eq!(client_request(&out, "$/cancel_request")["params"]["requestId"], old["id"]);
+    let mut item = async_item();
+    item["id"] = json!("new");
+    tell(&tr, "item/completed", json!({"threadId":"t","item":item}));
+    tr.from_server(&json!({"id":start["id"],"result":{"turn":{"id":"turn-2"}}}));
+    assert!(tr.lock().async_asks.values().any(|ask| ask.item == "new"));
 }
